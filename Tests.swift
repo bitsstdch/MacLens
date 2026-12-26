@@ -1,0 +1,214 @@
+// SPDX-FileCopyrightText: 2026 bitsstdch
+// SPDX-License-Identifier: Apache-2.0
+
+import AppKit
+import Foundation
+
+private func verifyMath() {
+    func item(_ t: Double, _ w: Double?, _ cpu: Double? = nil) -> PowerSample {
+        var sample = PowerSample()
+        sample.date = Date(timeIntervalSince1970:t)
+        sample.system = w
+        sample.source = w == nil ? "" : "test"
+        sample.cpu = cpu
+        return sample
+    }
+    let a = [item(0,10),item(2,20,4),item(6,30,6)]
+    let one = PowerStats(a,.system,seconds:60)
+    precondition(one.duration == 6 && abs((one.avg ?? 0) - 130.0/6) < 0.001)
+    precondition(PowerStats(a,.system,seconds:2).avg == 27.5)
+    precondition(abs((PowerStats(a,.cpu,seconds:60).avg ?? 0) - 32.0/6) < 0.001)
+    precondition(PowerStats([item(0,10),item(5,nil),item(7,90)],.system,seconds:60).avg == nil)
+    precondition(PowerStats([item(0,10),item(15,90)],.system,seconds:60).avg == nil)
+    precondition(PowerStats([item(0,10),item(1,10),item(5,nil),item(6,30),item(8,30)],.system,seconds:60).duration == 3)
+    precondition(PowerStats([], .system,seconds:60).avg == nil)
+    let node = HWNode("Device",groups:[HWGroup("Info",[HWField("序列号","ABCD-secret-physical"),HWField("Driver","AppleUSBSerial"),HWField("型号标识","Display",sensitive:true),HWField("Device","Display adapter")])])
+    let section = SectionData(.usb,[node])
+    for format: ExportKind in [.json,.report] {
+        let data = try! exportData(format,data:[.usb:section],samples:a,period:60)
+        let text = String(decoding:data,as:UTF8.self)
+        precondition(!text.contains("ABCD-secret-physical") && text.contains("AppleUSBSerial") && text.contains("Display adapter"))
+    }
+}
+@MainActor func validate(_ window: NSWindow, _ store: Inventory, _ monitor: Monitor) {
+    verifyMath()
+    verifyProfiles()
+    let directory = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("build/preview")
+    try! FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+    window.setContentSize(NSSize(width:1200,height:820))
+    window.appearance = NSAppearance(named:.aqua)
+    window.alphaValue = 0
+    window.orderBack(nil)
+    func save(_ file: String) {
+        guard let view = window.contentView else { fatalError("no view") }
+        view.layoutSubtreeIfNeeded()
+        let rect = view.bounds
+        guard let image = view.bitmapImageRepForCachingDisplay(in:rect) else { fatalError("no bitmap") }
+        view.cacheDisplay(in:rect,to:image)
+        let cg = image.cgImage!
+        let width = Int(rect.width), height = Int(rect.height)
+        let context = CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.interpolationQuality = .high
+        context.draw(cg,in:rect)
+        let data = NSBitmapImageRep(cgImage:context.makeImage()!).representation(using:.png,properties:[:])!
+        try! data.write(to:directory.appendingPathComponent(file + ".png"))
+        print("rendered \(file)  \(width) x \(height)")
+    }
+    Task { @MainActor in
+        let deadline = Date().addingTimeInterval(45)
+        while (!store.loading.isEmpty || monitor.series.count < 4) && Date() < deadline {
+            try? await Task.sleep(nanoseconds:200_000_000)
+        }
+        precondition(store.loading.isEmpty)
+        for area in Area.hardware {
+            let list = store.all(area)
+            let fields = list.flatMap { $0.node.groups }.reduce(0){ $0 + $1.fields.count }
+            print("\(area.label)  \(list.count) nodes  \(fields) fields")
+            precondition(Set(list.map(\.id)).count == list.count)
+        }
+        precondition(!store.all(.core).isEmpty && !monitor.series.isEmpty)
+        for a: Area in [.usb,.thunderbolt,.network] {
+            for d in store.all(a) {
+                print("links", d.id, d.field("物理接口标识") ?? "-", store.links(for:d).map(\.id).joined(separator:","))
+            }
+        }
+        print("Telemetry",monitor.series.count, monitor.last.source, monitor.stats(.system))
+        for area: Area in [.overview,.usb,.thunderbolt,.live,.core,.storage,.network,.peripherals,.drivers,.power] {
+            store.go(area)
+            try? await Task.sleep(nanoseconds:270_000_000)
+            save(area.rawValue)
+        }
+        if let ethernet = store.all(.usb).first(where:{$0.node.icon == "network"}) {
+            store.go(.usb,ethernet)
+            try? await Task.sleep(nanoseconds:300_000_000)
+            save("ethernet")
+        }
+        store.query = store.all(.usb).first(where: { $0.depth > 0 })?.node.title ?? "CPU"
+        try? await Task.sleep(nanoseconds:300_000_000)
+        save("search")
+        if let first = store.all(.drivers).first(where: { $0.depth > 0 && $0.field("标识符") != nil }) {
+            store.go(.drivers,first)
+            precondition(store.selected(in:.drivers)?.id == first.id)
+            try? await Task.sleep(nanoseconds:350_000_000)
+            save("deep")
+        }
+        window.setContentSize(NSSize(width:1030,height:645))
+        window.appearance = NSAppearance(named:.darkAqua)
+        for area: Area in [.overview,.usb,.live] {
+            store.go(area)
+            try? await Task.sleep(nanoseconds:350_000_000)
+            save("narrow-"+area.rawValue)
+        }
+        monitor.pause()
+        let count = monitor.series.count
+        for format: ExportKind in [.json, .report, .csv] {
+            let bytes = try! exportData(format,data:store.data,samples:monitor.series,period:monitor.period)
+            print("export",format,bytes.count)
+            if format == .json {
+                let object = try! JSONSerialization.jsonObject(with:bytes) as! [String:Any]
+                precondition((object["sections"] as? [Any])?.count == Area.hardware.count)
+            }
+        }
+        precondition(monitor.series.count == count)
+        monitor.pause()
+        store.reload()
+        while (!store.loading.isEmpty || monitor.series.count <= count) && Date() < deadline { try? await Task.sleep(nanoseconds:220_000_000) }
+        print("refresh",store.loading.count,"pause/resume",count,monitor.series.count)
+        precondition(store.loading.isEmpty && monitor.series.count > count)
+        print("Available channels", monitor.capabilities.available.map(\.rawValue))
+        monitor.pause()
+        let epoch = Date()
+        let testReadings = (0..<10).map { i in
+            PowerSample(date:epoch.addingTimeInterval(Double(i)*2),system:Double(i % 3 + 7),source:"模拟输入",batteryInstalled:false)
+        }
+        monitor.simulate(testReadings)
+        store.go(.live)
+        try? await Task.sleep(nanoseconds:350_000_000)
+        save("simulated-desktop")
+        print("PASS")
+        NSApp.terminate(nil)
+    }
+}
+
+private func verifyProfiles() {
+    let store = Inventory()
+    func meta(_ name:String, _ id:String) -> HWNode {
+        HWNode(name, groups:[HWGroup("Controller",[HWField("物理接口标识",id)])])
+    }
+    let a = meta("Port A","Socket-A"), b = meta("Port B","Socket-B")
+    let radio1 = HWNode("Adapter",groups:[HWGroup("Device",[HWField("位置 ID","0x100"),HWField("主机接口","Socket-A")])])
+    let radio2 = HWNode("Adapter",groups:[HWGroup("Device",[HWField("位置 ID","0x200"),HWField("主机接口","Socket-B")])])
+    let bus1 = HWNode("Bus",groups:a.groups,children:[radio1])
+    let bus2 = HWNode("Bus",groups:b.groups,children:[radio2])
+    let eth = HWNode("Ethernet",groups:[HWGroup("Device",[HWField("USB 位置 ID","0x200")])])
+    store.simulate(.usb,[bus1,bus2])
+    store.simulate(.network,[eth])
+    store.simulate(.thunderbolt,[b,a])
+    precondition(store.links(for:store.all(.usb)[1]).map(\.id) == ["thunderbolt/1"])
+    precondition(store.links(for:store.all(.network)[0]).map(\.id) == ["usb/1/0"])
+    store.go(.usb,store.all(.usb)[3])
+    store.simulate(.usb,[bus2,bus1])
+    precondition(store.selected(in:.usb)?.field("位置 ID") == "0x200")
+    store.simulate(.usb,[bus2,bus2])
+    precondition(store.links(for:store.all(.network)[0]).isEmpty)
+    store.simulate(.usb,[])
+    precondition(store.selected(in:.usb) == nil)
+    let tablet = PowerSample(system: 15.2,input: 26,battery: 9.8,percent: 70,source:"A",batteryInstalled:true)
+    let desktop = PowerSample(system: 36.0,source:"B",batteryInstalled:false)
+    let hidden = PowerSample(source:"unavailable")
+    precondition(TelemetryChannels([desktop]).available == [.system])
+    precondition(!TelemetryChannels([desktop]).hasBattery)
+    precondition(TelemetryChannels([tablet]).available == [.system,.input,.battery])
+    precondition(TelemetryChannels([hidden]).available == [.system])
+    precondition(PowerStats([hidden],.system,seconds:60).current == nil)
+    let report = try! exportData(.report,data:[:],samples:[desktop],period:60)
+    let text = String(decoding:report,as:UTF8.self)
+    precondition(!text.contains("电池净功率") && !text.contains("TCMb"))
+    print("PASS synthetic profiles: desktop, fanless portable, missing telemetry, multi-controller, duplicate location, reconnect")
+}
+
+@MainActor func validateAbout(_ about: AboutPanel) {
+    let model = about.model
+    precondition(model.credit == "由 bitsstdch 开发" && model.licenseID == "Apache-2.0")
+    precondition(model.copyright.contains("bitsstdch") && !model.version.contains("—"))
+    guard let text = model.license, text.contains("END OF TERMS AND CONDITIONS"),
+          text.contains("Version 2.0, January 2004"),
+          let file = Bundle.main.url(forResource: "NOTICE", withExtension: nil),
+          let notice = try? String(contentsOf: file, encoding: .utf8),
+          notice.contains("bitsstdch"), notice.contains(model.licenseID) else { fatalError("Bundled license") }
+    let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("build/preview")
+    try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    func select(_ title: String) {
+        let item = NSApp.mainMenu!.items.first!.submenu!.item(withTitle: title)!
+        precondition(NSApp.sendAction(item.action!, to: item.target, from: item))
+    }
+    func findText(_ view: NSView) -> NSTextView? {
+        if let textView = view as? NSTextView, textView.string == text { return textView }
+        return view.subviews.lazy.compactMap(findText).first
+    }
+    Task { @MainActor in
+        select("关于 Mac 透视")
+        let window = about.window!
+        for (page, name, style) in [(AboutPage.overview, "about", NSAppearance.Name.aqua),
+                                   (.license, "license", .aqua), (.license, "license-dark", .darkAqua),
+                                   (.overview, "about-dark", .darkAqua)] {
+            select(page == .overview ? "关于 Mac 透视" : "开源许可…")
+            precondition(about.window === window && model.page == page)
+            window.appearance = NSAppearance(named: style)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            let view = window.contentView!
+            view.layoutSubtreeIfNeeded()
+            if page == .license {
+                let visible = findText(view)!
+                precondition(!visible.isEditable && visible.isSelectable)
+                precondition(visible.enclosingScrollView != nil)
+            }
+            let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try! bitmap.representation(using: .png, properties: [:])!
+                .write(to: directory.appendingPathComponent(name + ".png"))
+        }
+        print("PASS", model.title, model.version, model.credit, model.licenseID, text.utf8.count, "bytes")
+        NSApp.terminate(nil)
+    }
+}

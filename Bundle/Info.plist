@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.maclens.hardware</string>
+<key>CFBundleName</key><string>Mac 透视</string>
+<key>CFBundleDisplayName</key><string>Mac 透视</string>
+<key>CFBundleExecutable</key><string>MacLens</string>
+<key>CFBundleIconFile</key><string>MacLens.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0.1</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+<key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
+<key>LSMinimumSystemVersion</key><string>11.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>MacLensDeveloper</key><string>bitsstdch</string>
+<key>MacLensLicense</key><string>Apache-2.0</string>
+<key>NSHumanReadableCopyright</key><string>© 2026 bitsstdch</string>
+</dict></plist>

@@ -1,0 +1,10 @@
+Mac 透视 (MacLens)
+Copyright 2026 bitsstdch
+
+由 bitsstdch 开发。
+
+Mac 透视项目的源代码采用 Apache License, Version 2.0（Apache-2.0）。
+许可全文见随附的 LICENSE。
+
+应用使用的 Apple 系统框架及随应用分发的 Swift 兼容运行库
+libswift_Concurrency.dylib 各自适用其原有许可条款。
