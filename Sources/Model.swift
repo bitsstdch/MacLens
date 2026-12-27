@@ -47,6 +47,10 @@ struct PowerSample: Codable, Sendable {
     var input: Double? = nil    // W, DC input
     var battery: Double? = nil  // W, positive charge, negative discharge
     var cpu: Double? = nil
+    // Partial process accounting is never a measurement of the entire CPU.
+    var cpuProcessEstimate: Double? = nil
+    var cpuProcessCount: Int? = nil
+    var cpuSource: String? = nil
     var gpu: Double? = nil
     var ane: Double? = nil
     var dram: Double? = nil

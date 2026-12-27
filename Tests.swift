@@ -31,6 +31,11 @@ private func verifyMath() {
     }
 }
 @MainActor func validate(_ window: NSWindow, _ store: Inventory, _ monitor: Monitor) {
+    verifyTBPCIRecords()
+    let testHost = verifyTBTopology()
+    verifyCPUSupplement()
+    verifyPowerEnergy()
+    verifyCPUContinuity()
     verifyMath()
     verifyProfiles()
     let directory = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("build/preview")
@@ -73,10 +78,26 @@ private func verifyMath() {
             }
         }
         print("Telemetry",monitor.series.count, monitor.last.source, monitor.stats(.system))
+        print("CPU samples", monitor.series.map { $0.cpu ?? $0.cpuProcessEstimate ?? -1 }, monitor.last.cpuSource ?? "-")
+        for d in store.all(.thunderbolt) {
+            if let state = d.field("PCIe 状态") { print("PCIe report", d.node.badge, state) }
+        }
         for area: Area in [.overview,.usb,.thunderbolt,.live,.core,.storage,.network,.peripherals,.drivers,.power] {
             store.go(area)
             try? await Task.sleep(nanoseconds:270_000_000)
             save(area.rawValue)
+        }
+        if let pci = store.all(.thunderbolt).first(where: { $0.field("传输节点 Active") != nil }) {
+            store.go(.thunderbolt, pci)
+            try? await Task.sleep(nanoseconds:250_000_000)
+            save("pci-status")
+        }
+        if monitor.capabilities.available.contains(.cpuEstimate) || monitor.capabilities.available.contains(.cpu) {
+            monitor.meter = monitor.last.cpuProcessEstimate != nil ? .cpuEstimate : .cpu
+            store.go(.live)
+            try? await Task.sleep(nanoseconds:250_000_000)
+            save("cpu-power")
+            monitor.meter = .system
         }
         if let ethernet = store.all(.usb).first(where:{$0.node.icon == "network"}) {
             store.go(.usb,ethernet)
@@ -125,6 +146,22 @@ private func verifyMath() {
         store.go(.live)
         try? await Task.sleep(nanoseconds:350_000_000)
         save("simulated-desktop")
+        // Reuse the full NVMe fixture to exercise the UI and bidirectional
+        // disk links, including a reused disk number after a reconnect.
+        func drive(_ id: String) -> HWNode {
+            HWNode("Test SSD", groups:[HWGroup("设备", [HWField("物理磁盘","disk7"),HWField("注册表 ID",id)])])
+        }
+        store.simulate(.thunderbolt,[testHost])
+        store.simulate(.storage,[drive("0x00112233")])
+        let slot = store.all(.thunderbolt).first { $0.field("传输节点 Active") != nil }!
+        let disk = store.all(.storage)[0]
+        precondition(store.links(for:slot).first?.id == disk.id)
+        precondition(store.links(for:disk).first?.target.field("块设备注册表 ID") == "0x00112233")
+        store.go(.thunderbolt,slot)
+        try? await Task.sleep(nanoseconds:300_000_000)
+        save("simulated-nvme")
+        store.simulate(.storage,[drive("0x00334455")])
+        precondition(!store.links(for:slot).contains { $0.target.area == .storage })
         print("PASS")
         NSApp.terminate(nil)
     }
@@ -211,4 +248,28 @@ private func verifyProfiles() {
         print("PASS", model.title, model.version, model.credit, model.licenseID, text.utf8.count, "bytes")
         NSApp.terminate(nil)
     }
+}
+
+private func verifyCPUContinuity() {
+    let samples = (0..<6).map { i -> PowerSample in
+        var s = PowerSample(date:Date(timeIntervalSince1970:Double(i*2)), source:"SMC")
+        if i == 0 { return s }
+        if i == 1 || i == 5 { s.cpu = 8; s.cpuSource = "IOReport" }
+        else { s.cpuProcessEstimate = Double(i); s.cpuSource = "可读进程能量估算"; s.cpuProcessCount = 22 }
+        return s
+    }
+    let native = PowerStats(samples,.cpu,seconds:60)
+    let partial = PowerStats(samples,.cpuEstimate,seconds:60)
+    precondition(native.duration == 4 && native.avg == 8 && native.current == 8)
+    precondition(partial.duration == 6 && partial.avg == 3 && partial.current == nil)
+    precondition(PowerStats(samples,.cpuEstimate,seconds:3).duration == 1)
+    let export = try! exportData(.csv,data:[:],samples:samples,period:60)
+    let text = String(decoding:export,as:UTF8.self)
+    precondition(text.contains("CPU 可读进程估算") && text.contains("可读进程能量估算"))
+    precondition(samples.dropFirst().allSatisfy { ($0.cpu == nil) != ($0.cpuProcessEstimate == nil) })
+    var simultaneous = samples
+    simultaneous[5].cpuProcessEstimate = 5
+    precondition(PowerStats(simultaneous,.cpuEstimate,seconds:60).avg == 3.5)
+    precondition(PowerStats(simultaneous,.cpu,seconds:60).avg == 8)
+    print("PASS CPU time weighting, separated estimate and export")
 }

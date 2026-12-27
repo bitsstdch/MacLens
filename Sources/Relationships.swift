@@ -47,6 +47,20 @@ extension Inventory {
         let usb = all(.usb)
         let tb = all(.thunderbolt)
         let others = all(.peripherals)
+        if item.area == .storage || item.area == .thunderbolt {
+            let disks = all(.storage).filter { $0.depth == 0 && $0.field("物理磁盘") != nil }
+            let endpoints = tb.filter { $0.field("块设备注册表 ID") != nil }
+            for endpoint in endpoints {
+                guard let id = endpoint.field("块设备注册表 ID"), let bsd = endpoint.field("物理磁盘"),
+                      endpoints.filter({ $0.field("块设备注册表 ID") == id && $0.field("物理磁盘") == bsd }).count == 1 else { continue }
+                let matching = disks.filter { $0.field("注册表 ID") == id && $0.field("物理磁盘") == bsd }
+                guard matching.count == 1, let disk = matching.first else { continue }
+                if item.id == disk.id { add(endpoint,"查看雷电路径") }
+                if item.id == endpoint.id || (endpoint.parents.contains(item.id) && item.field("物理磁盘 " + bsd) != nil) {
+                    add(disk,"磁盘详情 · " + bsd)
+                }
+            }
+        }
         if item.area == .thunderbolt {
             if item.node.icon == "display", let path = item.field("传输路径") {
                 let screens = others.filter { $0.node.icon == "display" && $0.field("系统路径") == path }

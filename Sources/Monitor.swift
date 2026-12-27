@@ -6,7 +6,7 @@ import AppKit
 import Darwin
 
 enum Meter: String, CaseIterable, Identifiable {
-    case system = "整机负载", input = "直流输入", battery = "电池净功率", cpu = "CPU", gpu = "GPU", dram = "DRAM", ane = "ANE"
+    case system = "整机负载", input = "直流输入", battery = "电池净功率", cpu = "CPU", cpuEstimate = "CPU 估算", gpu = "GPU", dram = "DRAM", ane = "ANE"
     var id: String { rawValue }
     var key: KeyPath<PowerSample,Double?> {
         switch self {
@@ -14,16 +14,17 @@ enum Meter: String, CaseIterable, Identifiable {
         case .input: return \.input
         case .battery: return \.battery
         case .cpu: return \.cpu
+        case .cpuEstimate: return \.cpuProcessEstimate
         case .gpu: return \.gpu
         case .dram: return \.dram
         case .ane: return \.ane
         }
     }
-    var component: Bool { [.cpu, .gpu, .dram, .ane].contains(self) }
+    var component: Bool { [.cpu, .cpuEstimate, .gpu, .dram, .ane].contains(self) }
 }
 struct TelemetryChannels {
-    // Only present fields that have been observed. Whole-machine power is always
-    // shown, even if unavailable, so another sensor cannot be mistaken for it.
+    // Whole-machine power remains visible even without data. Show a CPU
+    // placeholder while acquiring the first baseline or if no source works.
     var available: [Meter] = [.system]
     var hasBattery = false
     init(_ samples: [PowerSample]) {
@@ -31,6 +32,8 @@ struct TelemetryChannels {
         hasBattery = latest.batteryInstalled ?? (latest.percent != nil || latest.battery != nil)
         available = Meter.allCases.filter { m in
             if m == .system { return true }
+            if m == .cpu && latest.cpuSource != nil && latest.cpu == nil &&
+                !samples.reversed().contains(where: { $0.cpuProcessEstimate != nil }) { return true }
             if m == .battery && !hasBattery { return false }
             return samples.reversed().contains { $0[keyPath:m.key] != nil }
         }
@@ -58,7 +61,7 @@ struct PowerStats {
             }
             if let n = next, let v1 = n[keyPath: key], let v0 = s[keyPath: key] ?? (meter.component && !s.source.isEmpty ? v1 : nil) {
                 let gap = n.date.timeIntervalSince(s.date)
-                if gap > 0 && gap < 6.5 {
+                if gap > 0 && gap < 6.5 && (meter != .system || n.source == s.source) {
                     let span = min(gap, max(0, n.date.timeIntervalSince(start)))
                     // Component counters report the mean over the preceding interval.
                     let mean = meter.component ? v1 : v1 + (v0 - v1) * span / (2 * gap)
@@ -177,7 +180,7 @@ final class Monitor: ObservableObject {
         busy = true
         let generation = epoch
         queue.async { [self] in
-            let sample = readPower()
+            let sample = readPower(generation:generation)
             let state = machine.read()
             DispatchQueue.main.async { [self] in
                 busy = false
@@ -188,14 +191,17 @@ final class Monitor: ObservableObject {
                 }
                 let dt = old.map { sample.date.timeIntervalSince($0.date) } ?? 0
                 var s = sample
-                let sourceChanged = old.map { !$0.source.isEmpty && $0.source != s.source && $0.system != nil && s.system != nil } ?? false
-                if acceptedEpoch != generation || dt >= 6.5 || dt < 0 || sourceChanged {
+                if acceptedEpoch != generation || dt >= 6.5 || dt < 0 {
+                    s.cpuProcessEstimate = nil; s.cpuProcessCount = nil
+                    s.cpuSource = "等待第二次采样"
                     s.cpu = nil; s.gpu = nil; s.dram = nil; s.ane = nil
                     if dt < 0 { series.removeAll() }
                     else if let old {
                         series.append(PowerSample(date: old.date.addingTimeInterval(dt * 0.5)))
                     }
                 }
+                // A change in whole-machine sensor does not interrupt CPU
+                // counters. PowerStats checks whole-machine provenance separately.
                 acceptedEpoch = generation
                 if let oldest = series.first, s.date.timeIntervalSince(oldest.date) > 21605 {
                     series.removeAll { s.date.timeIntervalSince($0.date) > 21600 }
@@ -203,6 +209,8 @@ final class Monitor: ObservableObject {
                 usage = state
                 series.append(s)
                 capabilities = TelemetryChannels(series)
+                if meter == .cpu && s.cpu == nil && s.cpuProcessEstimate != nil { meter = .cpuEstimate }
+                if meter == .cpuEstimate && s.cpuProcessEstimate == nil && s.cpu != nil { meter = .cpu }
                 if !capabilities.available.contains(meter) { meter = .system }
             }
         }

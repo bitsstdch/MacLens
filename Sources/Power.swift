@@ -106,7 +106,7 @@ private final class PowerEnergy {
         let scale: Double
         let priority: Int
     }
-    private let counters: [String: [Counter]]
+    private let counters: [String: [[Counter]]]
     private var previous: (time: TimeInterval, values: [Key: Int64])?
     private var stalled = Set<Key>()
 
@@ -121,26 +121,55 @@ private final class PowerEnergy {
         }
     }
 
-    private static func identify(_ label: String, _ key: Key, _ scale: Double) -> Counter? {
+    private static func canonical(_ label: String) -> String {
         var name = label.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if name.hasSuffix(" ENERGY") || name.hasSuffix("_ENERGY") { name.removeLast(7) }
+        return name
+    }
+
+    private static func identify(_ label: String, _ key: Key, _ scale: Double,
+                                 clusters: Set<String>) -> Counter? {
+        var name = canonical(label)
+        let fullName = name
         var die = ""
         if name.hasPrefix("DIE_") {
             let parts = name.split(separator: "_", maxSplits: 2)
-            guard parts.count == 3, Int(parts[1]) != nil else { return nil }
-            die = String(parts[1])
+            guard parts.count == 3, let n = UInt(parts[1]) else { return nil }
+            die = String(n)
             name = String(parts[2])
         }
+        // Only count cluster totals corroborated by CPU complex performance
+        // channels. Never add per-core, SRAM or DTL values to a cluster.
+        if clusters.contains(fullName) && clusterName(fullName) {
+            return Counter(key:key, component:"CPU", subunit:fullName, scale:scale, priority:4)
+        }
         for part in ["CPU", "GPU", "ANE", "DRAM"] where name.hasPrefix(part) {
-            let rest = name.dropFirst(part.count)
-            let aggregate = rest == " ENERGY" || rest.isEmpty
-            if !aggregate && !rest.allSatisfy({ $0.isNumber }) { continue }
-            // Prefer one explicit total. Never add per-die or numbered
-            // components on top of an aggregate channel for the same part.
-            let rank = (aggregate ? 0 : 2) + (die.isEmpty ? 0 : 1)
-            return Counter(key: key, component: part, subunit: die + "_" + String(rest),
-                           scale: scale, priority: rank)
+            let tail = name.dropFirst(part.count)
+            guard tail.isEmpty || UInt(tail) != nil else { continue }
+            let rank = (tail.isEmpty ? 0 : 2) + (die.isEmpty ? 0 : 1)
+            return Counter(key:key, component:part, subunit:die + "_" + String(tail),
+                           scale:scale, priority:rank)
         }
         return nil
+    }
+
+    private static func clusterName(_ value: String) -> Bool {
+        let parts = value.split(separator:"_", maxSplits:2)
+        let name = parts.count == 3 && parts[0] == "DIE" && UInt(parts[1]) != nil
+            ? String(parts[2]) : value
+        guard let first = name.first, first.isLetter, name.dropFirst().hasPrefix("CPU") else { return false }
+        return name.count == 4 || name.dropFirst(4).allSatisfy { $0.isNumber }
+    }
+
+    private static func alternatives(_ choices: [Counter], clusters: Set<String>) -> [[Counter]] {
+        let groups = Dictionary(grouping: choices, by: \.priority)
+        return groups.keys.sorted().compactMap { rank -> [Counter]? in
+            guard let group = groups[rank] else { return nil }
+            let names = Set(group.map(\.subunit))
+            guard names.count == group.count, rank != 0 || group.count == 1,
+                  rank != 4 || names == clusters else { return nil }
+            return group
+        }
     }
 
     init?() {
@@ -161,6 +190,19 @@ private final class PowerEnergy {
               let source = copy(0, 0)?.takeRetainedValue(),
               let all = (source as NSDictionary)["IOReportChannels"] as? [NSDictionary] else { return nil }
 
+        // Discover a complete cluster set on this machine rather than assuming
+        // any particular combination of efficiency and performance cores.
+        var clusters = Set<String>()
+        if let subgroup = load("IOReportChannelGetSubGroup", Label.self) {
+            for entry in all {
+                let c = entry as CFDictionary
+                guard let group = subgroup(c)?.takeUnretainedValue() as String?,
+                      group == "CPU Complex Performance States",
+                      let label = name(c)?.takeUnretainedValue() as String? else { continue }
+                let key = Self.canonical(label)
+                if Self.clusterName(key) { clusters.insert(key) }
+            }
+        }
         var records: [Key: NSDictionary] = [:]
         var available: [String: [Counter]] = [:]
         for entry in all {
@@ -168,18 +210,19 @@ private final class PowerEnergy {
             guard format(c) == 1, let u = unit(c)?.takeUnretainedValue() as String?,
                   let scale = Self.scale(u), let label = name(c)?.takeUnretainedValue() as String? else { continue }
             let key = Key(driver: did(c), channel: cid(c))
-            guard records[key] == nil, let counter = Self.identify(label, key, scale) else { continue }
+            guard records[key] == nil, let counter = Self.identify(label, key, scale, clusters: clusters) else { continue }
             records[key] = entry
             available[counter.component, default: []].append(counter)
         }
-        var selected: [String: [Counter]] = [:]
+        var selected: [String: [[Counter]]] = [:]
         let list = NSMutableArray()
         for (part, choices) in available {
-            guard let priority = choices.map(\.priority).min() else { continue }
-            let best = choices.filter { $0.priority == priority }
-            guard Set(best.map(\.subunit)).count == best.count, priority != 0 || best.count == 1 else { continue }
-            selected[part] = best
-            for c in best { if let record = records[c.key] { list.add(record) } }
+            let sets = Self.alternatives(choices, clusters: clusters)
+            guard !sets.isEmpty else { continue }
+            selected[part] = part == "CPU" ? sets : [sets[0]]
+            for c in (selected[part] ?? []).flatMap({ $0 }) {
+                if let record = records[c.key] { list.add(record) }
+            }
         }
         guard list.count > 0 else { return nil }
         let request = NSMutableDictionary()
@@ -189,13 +232,20 @@ private final class PowerEnergy {
         guard let accepted = result?.takeRetainedValue(), let sub,
               let actual = (accepted as NSDictionary)["IOReportChannels"] as? [NSDictionary], !actual.isEmpty else { return nil }
         let good = Set(actual.map { Key(driver: did($0 as CFDictionary), channel: cid($0 as CFDictionary)) })
-        counters = selected.filter { _, set in set.allSatisfy { good.contains($0.key) } }
+        counters = selected.mapValues { sets in
+            sets.filter { set in set.allSatisfy { good.contains($0.key) } }
+        }.filter { !$0.value.isEmpty }
         guard !counters.isEmpty else { return nil }
         (subscription, channels) = (sub, accepted)
         self.driverID = did
         self.channelID = cid
         self.sample = sample
         self.number = number
+    }
+
+    func reset() {
+        previous = nil
+        stalled.removeAll()
     }
 
     func fill(_ result: inout PowerSample) {
@@ -219,29 +269,83 @@ private final class PowerEnergy {
             stalled.removeAll()
             return
         }
-        func watts(_ name: String) -> Double? {
-            guard let set = counters[name] else { return nil }
-            var joules = 0.0
-            for descriptor in set {
-                let id = descriptor.key
-                guard let now = values[id], let before = old.values[id], now >= before else { return nil }
-                joules += Double(now - before) * descriptor.scale
+        for (part, sets) in counters {
+            // Evaluate all candidates to keep a valid baseline for a fallback.
+            // Select just one non-overlapping source per interval.
+            var chosen: (Double, Int)?
+            for set in sets {
+                guard let first = set.first else { continue }
+                let watts = Self.interval(set, old.values, values, t - old.time, stalled: &stalled)
+                if chosen == nil, let watts { chosen = (watts, first.priority) }
             }
-            // A zero delta cannot distinguish idle hardware from a frozen
-            // driver. Skip the first change after a stall too, as that jump
-            // can contain energy accumulated over several sample periods.
-            guard let first = set.first else { return nil }
-            if joules <= 0 { stalled.insert(first.key); return nil }
-            if stalled.remove(first.key) != nil { return nil }
-            let power = joules / (t - old.time)
-            return power.isFinite && power <= 1500 ? power : nil
+            guard let (watts, rank) = chosen else { continue }
+            switch part {
+            case "CPU":
+                result.cpu = watts
+                result.cpuSource = ["IOReport · CPU 总量", "IOReport · 各裸片 CPU",
+                                    "IOReport · CPU 分项", "IOReport · 各裸片 CPU 分项",
+                                    "IOReport · CPU 簇合计"][rank]
+            case "GPU": result.gpu = watts
+            case "DRAM": result.dram = watts
+            case "ANE": result.ane = watts
+            default: break
+            }
         }
-        result.cpu = watts("CPU")
-        result.gpu = watts("GPU")
-        result.ane = watts("ANE")
-        result.dram = watts("DRAM")
     }
+
+    private static func interval(_ set: [Counter], _ old: [Key:Int64], _ new: [Key:Int64],
+                                 _ seconds: Double, stalled: inout Set<Key>) -> Double? {
+        guard let first = set.first, (0.2...6.5).contains(seconds) else { return nil }
+        var joules = 0.0
+        for counter in set {
+            guard let a = old[counter.key], let b = new[counter.key], a >= 0, b >= a else {
+                stalled.remove(first.key)
+                return nil
+            }
+            joules += Double(b - a) * counter.scale
+        }
+        // A driver waking up may deliver several intervals at once. Do not
+        // convert that catch-up jump into a spike in a single two-second bin.
+        if joules == 0 { stalled.insert(first.key); return nil }
+        guard stalled.remove(first.key) == nil else { return nil }
+        let watts = joules / seconds
+        return watts.isFinite && watts <= 1500 ? watts : nil
+    }
+
+    #if DIAGNOSTICS
+    static func verify() {
+        let clusters: Set<String> = ["MCPU0", "MCPU1", "PCPU"]
+        let labels = ["CPU Energy", "DIE_0_CPU Energy", "DIE_1_CPU Energy", "MCPU0", "MCPU1",
+                      "PCPU", "MCPU0DTL00", "PCPU0_SRAM", "MCPU0_0", "CPU Usage"]
+        func counter(_ index: Int, _ name: String) -> Counter? {
+            identify(name, Key(driver:1,channel:UInt64(index)), 0.001, clusters:clusters)
+        }
+        let list = labels.enumerated().compactMap { counter($0.offset,$0.element) }
+        let sets = alternatives(list,clusters:clusters)
+        precondition(list.count == 6 && sets.map(\.count) == [1,2,3])
+        precondition(alternatives(Array(list.dropLast()), clusters:clusters).count == 2)
+        precondition(alternatives(list + [counter(10,"CPU Energy")!],clusters:clusters).first?.count == 2)
+        precondition(counter(1,"ECPU0") == nil && counter(2,"CPU0 Energy")?.priority == 2)
+        precondition(scale("mJ") == 1e-3 && scale("µJ") == 1e-6 && scale("nJ") == 1e-9 && scale("W") == nil)
+        var stalled = Set<Key>()
+        let old = Dictionary(uniqueKeysWithValues:list.map { ($0.key, Int64(10)) })
+        var new = old.mapValues { $0 + 2000 }
+        precondition(interval(sets[1],old,new,2,stalled:&stalled) == 2)
+        precondition(interval(sets[2],old,new,2,stalled:&stalled) == 3)
+        precondition(interval(sets[0],old,old,2,stalled:&stalled) == nil)
+        precondition(interval(sets[0],old,new,2,stalled:&stalled) == nil)
+        precondition(interval(sets[0],old,new,2,stalled:&stalled) == 1)
+        precondition(interval(sets[0],new,old,2,stalled:&stalled) == nil)
+        new[list[1].key] = nil
+        precondition(interval(sets[1],old,new,2,stalled:&stalled) == nil)
+        precondition(interval(sets[0],old,new,12,stalled:&stalled) == nil)
+    }
+    #endif
 }
+
+#if DIAGNOSTICS
+func verifyPowerEnergy() { PowerEnergy.verify() }
+#endif
 
 private typealias PowerDict = [String: Any]
 
@@ -337,10 +441,19 @@ private final class PowerSampling: @unchecked Sendable {
     static let shared = PowerSampling()
     private let lock = NSLock()
     private let energy = PowerEnergy()
+    private var supplement = CPUSupplement()
 
-    func read() -> PowerSample {
+    private var generation: Int?
+    private var trackEstimate = false
+    func read(generation: Int) -> PowerSample {
         lock.lock()
         defer { lock.unlock() }
+        let first = self.generation != generation
+        if first {
+            self.generation = generation
+            energy?.reset()
+            supplement = CPUSupplement()
+        }
         let raw = powerRegistry()
         let data = raw.pwDict("PowerTelemetryData")
         let smc = PowerSMC()
@@ -378,15 +491,36 @@ private final class PowerSampling: @unchecked Sendable {
             s.note = "当前设备未提供可用的整机功率数据。"
         }
         energy?.fill(&s)
-        if energy != nil {
-            s.note += "分项按 IOReport 能量差计算区间均值，未更新时留空。"
+        // Keep a warm baseline. If a total stops updating, the fallback must
+        // measure the same two-second interval, not a gap spanning many ticks.
+        let other = supplement.read()
+        if s.cpu == nil {
+            if let host = other.hostWatts {
+                s.cpu = host
+                s.cpuSource = "Mach · CPU 总能量"
+            } else if other.processWatts != nil {
+                trackEstimate = true
+                s.cpuSource = "可读进程能量估算"
+            } else {
+                s.cpuSource = first ? "等待第二次采样" : "当前无有效 CPU 能量增量"
+            }
+        }
+        // Once the fallback is needed, keep its independent series running
+        // through intermittent IOReport recovery. The totals remain separate.
+        if trackEstimate, let estimate = other.processWatts {
+            s.cpuProcessEstimate = estimate
+            s.cpuProcessCount = other.matched
+        }
+        if energy != nil { s.note += "IOReport 分项按能量差计算区间均值。" }
+        if s.cpuProcessEstimate != nil {
+            s.note += "CPU 估算仅统计两次均可读的进程，不含受限及已退出的任务，可能偏低。"
         }
         if let key = s.temperatureKey { s.note += "温度取自 \(key)。" }
         return s
     }
 }
 
-func readPower() -> PowerSample { PowerSampling.shared.read() }
+func readPower(generation: Int = 0) -> PowerSample { PowerSampling.shared.read(generation:generation) }
 
 private func pwFormat(_ value: Double?, _ unit: String = "W", scale: Double = 1) -> String? {
     guard let value else { return nil }

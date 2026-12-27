@@ -153,7 +153,7 @@ private func augment(_ node: HWNode) -> HWNode {
 
 private func connectors() -> [UInt64] {
     var result = [UInt64]()
-    for name in ["IOUSBHostDevice", "IOThunderboltSwitch", "IOThunderboltPort", "IODisplayConnect", "IOEthernetInterface", "IOMedia"] {
+    for name in ["IOUSBHostDevice", "IOThunderboltSwitch", "IOThunderboltPort", "IOPCIDevice", "IONVMeController", "IODisplayConnect", "IOEthernetInterface", "IOMedia"] {
         var iter: io_iterator_t = 0
         guard IOServiceGetMatchingServices(mach_port_t(0), IOServiceMatching(name), &iter) == KERN_SUCCESS else { continue }
         while true {

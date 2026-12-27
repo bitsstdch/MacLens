@@ -124,7 +124,7 @@ struct LivePane: View {
                             let active = meter == m
                             Button { monitor.meter = m } label: {
                                 Text(m.rawValue).font(.system(size:13,weight:active ? .semibold : .regular))
-                                    .foregroundColor(active ? mintInk : muted).padding(.horizontal,12).frame(height:30)
+                                    .foregroundColor(active ? mintInk : muted).padding(.horizontal,monitor.capabilities.available.count > 6 ? 6 : 12).frame(height:30)
                             }.buttonStyle(HitStyle(on:active,tintColor:mintInk))
                         }
                         Spacer()
@@ -142,7 +142,7 @@ struct LivePane: View {
                     HStack {
                         Text("有效时长 " + durationLabel(stats.duration) + "  ·  按采样间隔加权，跳过中断时段").finePrint()
                         Spacer()
-                        Text("整机来源  " + s.source).finePrint()
+                        Text(source(meter, s)).finePrint()
                     }
                 }.card()
                 HStack(alignment:.top,spacing:14) {
@@ -165,9 +165,15 @@ struct LivePane: View {
                                 }.padding(.horizontal,4).frame(height:21)
                             }.buttonStyle(HitStyle(on:meter == m,tintColor:mintInk,radius:5))
                         }
+                        if let count = s.cpuProcessCount {
+                            Text("CPU 估算来自 \(count) 个可读进程，未计入内核和受限任务，可能偏低。")
+                                .font(.system(size:12)).foregroundColor(accentOrange).fixedSize(horizontal:false, vertical:true)
+                        } else if s.cpu == nil, let status = s.cpuSource {
+                            Text("CPU · " + status).finePrint()
+                        }
                         if monitor.capabilities.available.count < 6 {
                             Divider()
-                            Text("只显示本机有有效读数的分项。芯片分项取两次采样之间的均值，分项之和不能代替整机功率。").finePrint().lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                            Text("芯片分项为两次采样之间的均值。分项之和不能代替整机功率。").finePrint().lineSpacing(3).fixedSize(horizontal:false,vertical:true)
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading).card()
                     VStack(alignment:.leading,spacing:11) {
@@ -194,6 +200,14 @@ struct LivePane: View {
                 }
                 Text(powerNotes(s)).finePrint().lineSpacing(3).fixedSize(horizontal:false,vertical:true)
             }.padding(.horizontal,24).padding(.bottom,22)
+        }
+    }
+    private func source(_ meter: Meter, _ s: PowerSample) -> String {
+        switch meter {
+        case .cpuEstimate: return "CPU 估算 · 可读进程能量差"
+        case .cpu: return s.cpu == nil ? "CPU 总量暂无读数" : (s.cpuSource ?? "CPU")
+        case .gpu, .ane, .dram: return "IOReport · 能量差"
+        default: return "整机来源  " + s.source
         }
     }
     func powerNotes(_ s: PowerSample) -> String {

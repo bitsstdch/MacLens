@@ -145,6 +145,10 @@ private struct ExportSnapshot: Encodable {
         if let last = power.latest {
             lines.append("末次采样  \(clock.string(from: last.date))  \(last.source)")
             if !last.note.isEmpty { lines.append(last.note) }
+            if let src = last.cpuSource {
+                lines.append("CPU 来源  " + src)
+                if let count = last.cpuProcessCount { lines.append("CPU 估算覆盖 \(count) 个可读进程") }
+            }
             lines.append("平均功率按有效时长加权，跳过暂停、休眠与缺测间隔。" + ((last.batteryInstalled ?? (last.percent != nil)) ? "电池净功率为正表示充电。" : ""))
             for row in power.statistics {
                 lines.append("  \(row.label)    最新 \(number(row.currentW,"W"))    平均 \(number(row.meanW,"W"))    峰值 \(number(row.peakW,"W"))    有效 \(number(row.validSeconds,"s"))")
@@ -187,7 +191,7 @@ private func exportSamples(_ samples: [PowerSample]) -> Data {
     let fans = samples.map { $0.fans.count }.max() ?? 0
     let header = ["采样时间 (UTC)", "记录类型", "整机负载 (W)", "直流输入 (W)", "电池净功率 (W，正值充电)",
                   "CPU (W)", "GPU (W)", "DRAM (W)", "ANE (W)", "电池电量 (%)", "外接供电", "温度 (°C)", "温度传感器"]
-        + (0..<fans).map { "风扇 \($0 + 1) (rpm)" } + ["整机读数来源", "备注"]
+        + (0..<fans).map { "风扇 \($0 + 1) (rpm)" } + ["整机读数来源", "备注", "CPU 可读进程估算 (W)", "CPU 来源", "匹配进程数"]
     var body = "\u{FEFF}" + header.joined(separator: ",") + "\r\n"
     func numeric(_ x: Double?) -> String {
         guard let x, x.isFinite else { return "" }
@@ -202,12 +206,13 @@ private func exportSamples(_ samples: [PowerSample]) -> Data {
     }
     for s in samples {
         let values = [s.system,s.input,s.battery,s.cpu,s.gpu,s.dram,s.ane,s.percent]
-        let gap = s.source.isEmpty && s.note.isEmpty && s.fans.isEmpty && s.external == nil && s.cpuTemperature == nil && values.allSatisfy { $0 == nil }
+        let gap = s.cpuProcessEstimate == nil && s.source.isEmpty && s.note.isEmpty && s.fans.isEmpty && s.external == nil && s.cpuTemperature == nil && values.allSatisfy { $0 == nil }
         var row = [clock.string(from: s.date), gap ? "采样间隔" : "采样"]
         row += values.map(numeric)
         row += [s.external.map { $0 ? "是" : "否" } ?? "", numeric(s.cpuTemperature),quoted(s.temperatureKey ?? "")]
         row += (0..<fans).map { $0 < s.fans.count ? numeric(s.fans[$0]) : "" }
         row += [quoted(s.source), quoted(s.note)]
+        row += [numeric(s.cpuProcessEstimate), quoted(s.cpuSource ?? ""), s.cpuProcessCount.map(String.init) ?? ""]
         body += row.joined(separator: ",") + "\r\n"
     }
     return Data(body.utf8)

@@ -225,19 +225,27 @@ private enum StorageScan {
         return HWNode(bsd.isEmpty ? "物理分区" : bsd, subtitle: label, icon: "square.split.2x1", badge: bytes(p["Size"], short: true), groups: valid(groups))
     }
 
+    // Stop before a USB-to-storage bridge. Its upstream xHCI controller may
+    // itself be a tunneled PCI device, but the disk is still a USB disk.
+    static func ancestors(of disk: Entry) -> [Entry] {
+        var result: [Entry] = []
+        var cursor = disk.parent
+        while let item = cursor, result.count < 32 {
+            result.append(item)
+            if item.isService("IOPCIDevice") || item.isService("IOUSBHostDevice") ||
+                item.isService("IOUSBDevice") || item.kind == "AppleARMIODevice" { break }
+            cursor = item.parent
+        }
+        return result
+    }
+
     static func block(_ disk: Entry, profiles: [DiskMap], cardInfo: [DiskMap], apfs: [DiskMap]) -> HWNode? {
         let p = disk.properties
         let proto = p["Protocol Characteristics"] as? DiskMap ?? [:]
         let device = p["Device Characteristics"] as? DiskMap ?? [:]
         let bus = firstText(proto["Physical Interconnect"], p["Physical Interconnect"])
         if bus == "Virtual Interface" || disk.kind.contains("DiskImage") { return nil }
-        var ancestors: [Entry] = []
-        var cursor = disk.parent
-        while let item = cursor, ancestors.count < 32 {
-            ancestors.append(item)
-            if item.isService("IOPCIDevice") || item.isService("IOUSBHostDevice") || item.isService("IOUSBDevice") || item.kind == "AppleARMIODevice" { break }
-            cursor = item.parent
-        }
+        let ancestors = ancestors(of: disk)
         let controller = ancestors.first {
             $0.isService("IONVMeController") || $0.kind.contains("NVMeController") ||
             $0.kind.contains("AHCIBlockStorage") || $0.properties["NVMe Revision Supported"] != nil ||
@@ -257,7 +265,9 @@ private enum StorageScan {
         let location = firstText(proto["Physical Interconnect Location"], p["Physical Interconnect Location"], parent["Physical Interconnect Location"])
         let position = ["Internal":"内置", "External":"外接"][location] ?? ((info["Internal"] as? Bool).map { $0 ? "内置" : "外接" } ?? location)
         let interconnect = firstText(bus, parent["Physical Interconnect"], info["BusProtocol"])
-        let nvme = disk.kind.contains("NVMe") || parent["NVMe Revision Supported"] != nil || p["NVMe SMART Capable"] != nil
+        let nvme = usb == nil && (disk.kind.contains("NVMe") || controller?.isService("IONVMeController") == true ||
+            parent["NVMe Revision Supported"] != nil || p["NVMe SMART Capable"] != nil ||
+            number(pci?.properties["class-code"]) == 0x010802)
         let serial = firstText(parent["Serial Number"], device["Serial Number"], nand["controller-unique-id"])
         let model = firstText(parent["Model Number"], device["Product Name"], info["MediaName"])
         let matches = profiles.filter {
@@ -466,4 +476,61 @@ func collectStorage() -> [HWNode] {
     }
     if let pci = StorageScan.pci() { nodes.append(pci) }
     return nodes + StorageScan.serialBuses()
+}
+
+// A disk is identified by its live IOBlockStorageDevice, not a re-usable
+// BSD disk number or a model that may occur in several enclosures.
+struct TBPCIDisk {
+    let blockID: String
+    let bsd: String
+    let model: String
+    let capacity: String
+    let nvme: Bool
+    let link: String
+    let driver: String
+
+    var node: HWNode {
+        let bus = nvme ? "NVMe" : "PCIe 存储"
+        let fields = [HWField("物理磁盘", bsd), HWField("设备型号", model), HWField("容量", capacity),
+                      HWField("存储接口", bus), HWField("PCIe 端点报告链路", link),
+                      HWField("控制器驱动类", driver), HWField("块设备注册表 ID", blockID),
+                      HWField("介质状态", "系统已识别物理磁盘。卷是否挂载请查看“存储与 PCIe”。")]
+        return HWNode(model.isEmpty ? bsd : model, subtitle: [bus, bsd, link].filter { !$0.isEmpty }.joined(separator:" · "),
+                      icon:"externaldrive", badge:capacity,
+                      groups:[HWGroup("PCIe 存储介质", fields.filter { !$0.value.isEmpty })])
+    }
+}
+
+// Walk from a block device to its nearest PCI function, then let the PCI
+// collector follow bridge parents to the nearest external router. Do not
+// require a mounted volume or a successful diskutil/system_profiler query.
+func tbPCIPhysicalMedia() -> [UInt64: [TBPCIDisk]] {
+    typealias S = StorageScan
+    var byEndpoint = [UInt64: [TBPCIDisk]]()
+    for disk in StorageEntry.matching("IOBlockStorageDevice") where disk.id != 0 {
+        let proto = disk.properties["Protocol Characteristics"] as? DiskMap ?? [:]
+        let bus = S.firstText(proto["Physical Interconnect"],disk.properties["Physical Interconnect"])
+        guard !disk.kind.contains("DiskImage"), !["virtual interface","usb"].contains(bus.lowercased()) else { continue }
+        let chain = S.ancestors(of:disk)
+        guard let pci = chain.last, pci.isService("IOPCIDevice"), pci.id != 0,
+              !chain.contains(where: { $0.isService("IOUSBHostInterface") || $0.isService("IOUSBInterface") }) else { continue }
+        let driver = chain.first { $0.isService("IONVMeController") || $0.kind.contains("NVMeController") ||
+            $0.properties["NVMe Revision Supported"] != nil || $0.kind.contains("AHCI") }
+        let nvme = S.number(pci.properties["class-code"]) == 0x010802 ||
+            driver?.isService("IONVMeController") == true || driver?.kind.contains("NVMe") == true || disk.kind.contains("NVMe")
+        let device = disk.properties["Device Characteristics"] as? DiskMap ?? [:]
+        let model = S.firstText(driver?.properties["Model Number"], device["Product Name"])
+        let layer = disk.children.first { $0.isService("IOBlockStorageDriver") } ?? disk
+        for medium in layer.children where medium.isService("IOMedia") {
+            let m = medium.properties
+            let name = S.text(m["BSD Name"])
+            guard name.range(of: #"^disk[0-9]+$"#, options:.regularExpression) != nil,
+                  m["Whole"] as? Bool != false, (S.number(m["Size"]) ?? 0) > 0 else { continue }
+            let d = TBPCIDisk(blockID:S.hex(disk.id,8), bsd:name, model:model, capacity:S.bytes(m["Size"],short:true),
+                              nvme:nvme, link:S.pcie(pci.properties["IOPCIExpressLinkStatus"],compact:true),
+                              driver:driver?.kind ?? "")
+            byEndpoint[pci.id, default:[]].append(d)
+        }
+    }
+    return byEndpoint
 }
