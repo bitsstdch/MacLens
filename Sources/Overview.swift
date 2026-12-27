@@ -7,7 +7,10 @@ struct Overview: View {
     @EnvironmentObject private var store: Inventory
     let monitor: Monitor
     var mac: Device? { store.all(.core).first }
-    func named(_ s: String) -> Device? { store.all(.core).first { $0.node.title.contains(s) && $0.depth == 0 } }
+    func named(_ s: String) -> Device? {
+        let title = ["CPU":"中央处理器 CPU","GPU":"图形处理器 GPU","ANE":"神经网络引擎 ANE"][s] ?? s
+        return store.all(.core).first { $0.depth == 0 && $0.node.title == title }
+    }
     var body: some View {
         ScrollView {
             VStack(alignment:.leading,spacing:16) {
@@ -49,10 +52,13 @@ struct Overview: View {
                     }
                 }
                 Spacer()
-                VStack(alignment:.trailing,spacing:12) {
+                VStack(alignment:.trailing,spacing:8) {
                     HStack(spacing:7) {
                         Image(systemName:"apple.logo").font(.system(size:18))
                         Text(mac?.field("芯片") ?? "—").font(.system(size:20,weight:.semibold,design:.rounded))
+                    }
+                    if let detail = named("CPU")?.field("核心配置") {
+                        Text(detail).font(.system(size:12)).opacity(0.86).lineLimit(1).minimumScaleFactor(0.8)
                     }
                     HStack(spacing:12) {
                         ForEach(["CPU","GPU","ANE"],id:\.self) { name in

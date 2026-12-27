@@ -103,6 +103,7 @@ private final class PowerEnergy {
         let key: Key
         let component: String
         let subunit: String
+        let die: UInt?
         let scale: Double
         let priority: Int
     }
@@ -127,47 +128,56 @@ private final class PowerEnergy {
         return name
     }
 
-    private static func identify(_ label: String, _ key: Key, _ scale: Double,
-                                 clusters: Set<String>) -> Counter? {
-        var name = canonical(label)
-        let fullName = name
-        var die = ""
-        if name.hasPrefix("DIE_") {
-            let parts = name.split(separator: "_", maxSplits: 2)
-            guard parts.count == 3, let n = UInt(parts[1]) else { return nil }
-            die = String(n)
-            name = String(parts[2])
-        }
-        // Only count cluster totals corroborated by CPU complex performance
-        // channels. Never add per-core, SRAM or DTL values to a cluster.
-        if clusters.contains(fullName) && clusterName(fullName) {
-            return Counter(key:key, component:"CPU", subunit:fullName, scale:scale, priority:4)
-        }
+    private static func dieChannel(_ value: String) -> (id: UInt, name: String)? {
+        guard value.hasPrefix("DIE_") else { return nil }
+        let parts = value.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[1].allSatisfy({ $0.isNumber }),
+              let id = UInt(parts[1]), !parts[2].isEmpty else { return nil }
+        return (id, String(parts[2]))
+    }
+
+    private static func component(_ name: String) -> (part: String, index: UInt?)? {
         for part in ["CPU", "GPU", "ANE", "DRAM"] where name.hasPrefix(part) {
             let tail = name.dropFirst(part.count)
-            guard tail.isEmpty || UInt(tail) != nil else { continue }
-            let rank = (tail.isEmpty ? 0 : 2) + (die.isEmpty ? 0 : 1)
-            return Counter(key:key, component:part, subunit:die + "_" + String(tail),
-                           scale:scale, priority:rank)
+            if tail.isEmpty { return (part, nil) }
+            if tail.allSatisfy({ $0.isNumber }), let index = UInt(tail) { return (part, index) }
         }
         return nil
     }
 
-    private static func clusterName(_ value: String) -> Bool {
-        let parts = value.split(separator:"_", maxSplits:2)
-        let name = parts.count == 3 && parts[0] == "DIE" && UInt(parts[1]) != nil
-            ? String(parts[2]) : value
+    private static func identify(_ label: String, _ key: Key, _ scale: Double,
+                                 clusters: Set<String>) -> Counter? {
+        let fullName = canonical(label)
+        let qualified = dieChannel(fullName)
+        let die = qualified?.id
+        let name = qualified?.name ?? fullName
+        // Only count cluster totals corroborated by CPU complex performance
+        // channels. Never add per-core, SRAM or DTL values to a cluster.
+        if clusters.contains(fullName) && clusterName(name) {
+            return Counter(key:key, component:"CPU", subunit:fullName, die:die, scale:scale, priority:4)
+        }
+        guard let (part, index) = component(name) else { return nil }
+        let rank = (index == nil ? 0 : 2) + (die == nil ? 0 : 1)
+        let subunit = (die.map(String.init) ?? "") + "_" + (index.map(String.init) ?? "")
+        return Counter(key:key, component:part, subunit:subunit, die:die, scale:scale, priority:rank)
+    }
+
+    private static func clusterName(_ name: String) -> Bool {
         guard let first = name.first, first.isLetter, name.dropFirst().hasPrefix("CPU") else { return false }
         return name.count == 4 || name.dropFirst(4).allSatisfy { $0.isNumber }
     }
 
-    private static func alternatives(_ choices: [Counter], clusters: Set<String>) -> [[Counter]] {
+    private static func alternatives(_ choices: [Counter], clusters: Set<String>, dies: Set<UInt>) -> [[Counter]] {
         let groups = Dictionary(grouping: choices, by: \.priority)
         return groups.keys.sorted().compactMap { rank -> [Counter]? in
             guard let group = groups[rank] else { return nil }
             let names = Set(group.map(\.subunit))
             guard names.count == group.count, rank != 0 || group.count == 1,
                   rank != 4 || names == clusters else { return nil }
+            // Only compare die-qualified readings. A global total or an
+            // unqualified cluster set is still a valid independent fallback.
+            let covered = Set(group.compactMap(\.die))
+            if !covered.isEmpty && (covered != dies || group.contains { $0.die == nil }) { return nil }
             return group
         }
     }
@@ -192,15 +202,21 @@ private final class PowerEnergy {
 
         // Discover a complete cluster set on this machine rather than assuming
         // any particular combination of efficiency and performance cores.
-        var clusters = Set<String>()
-        if let subgroup = load("IOReportChannelGetSubGroup", Label.self) {
-            for entry in all {
-                let c = entry as CFDictionary
-                guard let group = subgroup(c)?.takeUnretainedValue() as String?,
-                      group == "CPU Complex Performance States",
-                      let label = name(c)?.takeUnretainedValue() as String? else { continue }
-                let key = Self.canonical(label)
-                if Self.clusterName(key) { clusters.insert(key) }
+        var clusters = Set<String>(), dies = Set<UInt>()
+        let subgroup = load("IOReportChannelGetSubGroup", Label.self)
+        for entry in all {
+            let c = entry as CFDictionary
+            guard let label = name(c)?.takeUnretainedValue() as String? else { continue }
+            let key = Self.canonical(label)
+            let qualified = Self.dieChannel(key)
+            let body = qualified?.name ?? key
+            let cluster = Self.clusterName(body)
+            // Discover die IDs before discarding counters with unsupported
+            // units or formats. Neither die count nor numbering is assumed.
+            if let id = qualified?.id, cluster || Self.component(body) != nil { dies.insert(id) }
+            if cluster, let subgroup,
+               subgroup(c)?.takeUnretainedValue() as String? == "CPU Complex Performance States" {
+                clusters.insert(key)
             }
         }
         var records: [Key: NSDictionary] = [:]
@@ -217,7 +233,7 @@ private final class PowerEnergy {
         var selected: [String: [[Counter]]] = [:]
         let list = NSMutableArray()
         for (part, choices) in available {
-            let sets = Self.alternatives(choices, clusters: clusters)
+            let sets = Self.alternatives(choices, clusters: clusters, dies: dies)
             guard !sets.isEmpty else { continue }
             selected[part] = part == "CPU" ? sets : [sets[0]]
             for c in (selected[part] ?? []).flatMap({ $0 }) {
@@ -321,18 +337,38 @@ private final class PowerEnergy {
             identify(name, Key(driver:1,channel:UInt64(index)), 0.001, clusters:clusters)
         }
         let list = labels.enumerated().compactMap { counter($0.offset,$0.element) }
-        let sets = alternatives(list,clusters:clusters)
+        let dies = Set(labels.compactMap { dieChannel(canonical($0))?.id })
+        precondition(dies == [0, 1] && dieChannel("DIE__1_CPU") == nil)
+        let sets = alternatives(list,clusters:clusters,dies:dies)
         precondition(list.count == 6 && sets.map(\.count) == [1,2,3])
-        precondition(alternatives(Array(list.dropLast()), clusters:clusters).count == 2)
-        precondition(alternatives(list + [counter(10,"CPU Energy")!],clusters:clusters).first?.count == 2)
+        precondition(alternatives(Array(list.dropLast()), clusters:clusters,dies:dies).count == 2)
+        precondition(alternatives(list + [counter(10,"CPU Energy")!],clusters:clusters,dies:dies).first?.count == 2)
         precondition(counter(1,"ECPU0") == nil && counter(2,"CPU0 Energy")?.priority == 2)
         precondition(scale("mJ") == 1e-3 && scale("µJ") == 1e-6 && scale("nJ") == 1e-9 && scale("W") == nil)
+
+        // Missing die totals cannot outrank complete global or cluster counters.
+        let partial = list.filter { $0.die != 1 }
+        let fallback = alternatives(partial, clusters:clusters, dies:dies)
+        precondition(fallback.compactMap { $0.first?.priority } == [0,4])
+        precondition(alternatives([list[1]],clusters:[],dies:[0]).count == 1)
+        precondition(alternatives([list[1]],clusters:[],dies:dies).isEmpty)
+        let a = counter(20,"DIE_2_CPU0 Energy")!, b = counter(21,"DIE_5_CPU0 Energy")!
+        precondition(alternatives([a],clusters:[],dies:[2,5]).isEmpty)
+        precondition(alternatives([a,b],clusters:[],dies:[2,5]).first?.count == 2)
+        precondition(alternatives([counter(22,"DIE_0_GPU Energy")!],clusters:[],dies:dies).isEmpty)
+        let names: Set<String> = ["DIE_0_ECPU0","DIE_1_ECPU0"]
+        let pairs = names.enumerated().compactMap {
+            identify($0.element, Key(driver:2,channel:UInt64($0.offset)), 0.001, clusters:names)
+        }
+        precondition(alternatives(pairs,clusters:names,dies:dies).first?.count == 2)
+        precondition(alternatives(pairs,clusters:names,dies:[0,1,2]).isEmpty)
         var stalled = Set<Key>()
         let old = Dictionary(uniqueKeysWithValues:list.map { ($0.key, Int64(10)) })
         var new = old.mapValues { $0 + 2000 }
         precondition(interval(sets[1],old,new,2,stalled:&stalled) == 2)
         precondition(interval(sets[2],old,new,2,stalled:&stalled) == 3)
         precondition(interval(sets[0],old,old,2,stalled:&stalled) == nil)
+        precondition(interval(fallback[1],old,new,2,stalled:&stalled) == 3)
         precondition(interval(sets[0],old,new,2,stalled:&stalled) == nil)
         precondition(interval(sets[0],old,new,2,stalled:&stalled) == 1)
         precondition(interval(sets[0],new,old,2,stalled:&stalled) == nil)

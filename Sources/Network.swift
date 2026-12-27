@@ -212,12 +212,19 @@ private func netDeviceFields(_ hw: NetHardware, _ ethernet: NetDict) -> [HWField
     add("产品", ethernet["spethernet_product_name"] ?? hw.usb["USB Product Name"] ?? ethernet["_name"])
     if let builtIn = hw.builtIn { add("内建接口标记", builtIn ? "是" : "否") }
     add("控制器型号", hw.controller["IOModel"])
-    add("芯片标识", hw.controller["ChipID"] ?? hw.controller["Chip ID"])
+    let chipID = hw.controller["ChipID"] ?? hw.controller["Chip ID"]
+    if let bytes = chipID as? Data {
+        let raw = bytes.prefix(64).map { String(format: "%02X", $0) }.joined(separator: " ")
+        add("芯片标识原始字节", raw + (bytes.count > 64 ? " …" : ""))
+    } else {
+        add("芯片标识", chipID)
+    }
     add("控制器固件", hw.controller["FirmwareVersion"] ?? hw.controller["Firmware Version"])
     if !hw.usb.isEmpty || ethernet["spethernet_bus"] as? String == "spethernet_usb_device" {
         let vid = usbID("idVendor", "spethernet_vendor-id")
         let pid = usbID("idProduct", "spethernet_product-id")
         add("USB 厂商 ID", vid)
+        fields += HardwareVendors.fields(.usb, id: vid, label: "USB VID 持有者")
         add("USB 产品 ID", pid)
         if let location = (hw.usb["locationID"] ?? hw.controller["locationID"]) as? NSNumber { add("USB 位置 ID", String(format: "0x%08X", location.uint32Value)) }
         if let speed = ((hw.usb["UsbLinkSpeed"] ?? hw.usb["USBLinkSpeed"]) as? NSNumber)?.doubleValue, speed > 0 {
@@ -229,6 +236,7 @@ private func netDeviceFields(_ hw: NetHardware, _ ethernet: NetDict) -> [HWField
     add("平台", hw.wireless["Category"])
     add("PCI 设备名", hw.pciName)
     add("PCI 型号", hw.pci["model"])
+    fields += HardwareVendors.fields(.pci, id: hw.pci["vendor-id"], label: "PCI 厂商 ID 持有者")
     add("PCI 位置", hw.pci["pcidebug"])
     for (label, key) in [("PCI 厂商 ID", "vendor-id"), ("PCI 设备 ID", "device-id"), ("PCI 修订号", "revision-id")] {
         if let data = hw.pci[key] as? Data, data.count >= 2 {

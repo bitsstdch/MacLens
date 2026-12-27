@@ -92,8 +92,27 @@ private func usbIDs(_ props: USBProps, _ report: USBProps) -> [HWField] {
     let pid = usbIdentifier(props, vendor: false) ?? usbIdentifier(report, vendor: false)
     var rows = [HWField]()
     if let vid, let pid { rows.append(HWField("VID:PID", String(format: "%04x:%04x", vid, pid))) }
-    if let vid { rows.append(HWField("供应商 ID · VID", usbHex(vid))) }
+    if let vid {
+        rows.append(HWField("供应商 ID · VID", usbHex(vid)))
+        if let raw = report.usbString("vendor_id"), HardwareVendors.identifier(raw) == vid,
+           let opening = raw.firstIndex(of: "("), raw.hasSuffix(")"), raw.distance(from: opening, to: raw.endIndex) > 2 {
+            rows.append(HWField("系统报告的 VID 厂商", String(raw[opening...].dropFirst().dropLast())))
+        } else {
+            rows += HardwareVendors.fields(.usb, id: vid, label: "USB VID 持有者")
+        }
+    }
     if let pid { rows.append(HWField("产品 ID · PID", usbHex(pid))) }
+    return rows
+}
+
+private func usbControllerPCI(_ report: USBProps) -> [HWField] {
+    var rows = [HWField]()
+    for (title, modern, legacy) in [("PCI 厂商 ID", "USBControllerKeyPCIVendorID", "pci_vendor_id"),
+                                     ("PCI 设备 ID", "USBControllerKeyPCIDeviceID", "pci_device_id"),
+                                     ("PCI 修订", "USBControllerKeyPCIRevisionID", "pci_revision_id")] {
+        if let value = report.usbString(modern, legacy) { rows.append(HWField(title, value)) }
+    }
+    rows += HardwareVendors.fields(.pci, id: report["USBControllerKeyPCIVendorID"] ?? report["pci_vendor_id"], label: "PCI 厂商 ID 持有者")
     return rows
 }
 
@@ -341,6 +360,7 @@ private struct USBTree {
             icon = "point.3.connected.trianglepath.dotted"
             short.append(name)
             link.append(HWField("主控制器", name))
+            link += usbControllerPCI(r)
             if let bus = p.usbString("UsbHostControllerProtocolRevision") { link.append(HWField("协议版本", bus)) }
             if let match = p.usbString("IONameMatched") { link.append(HWField("硬件匹配名", match)) }
             if let limit = p.usbString("UsbHostControllerTierLimit") { link.append(HWField("拓扑层级上限", limit)) }
@@ -468,14 +488,14 @@ private func usbReportFallback(_ r: USBProps, controller: Bool) -> HWNode {
         ("USB4 隧道", ["USBDeviceKeyUSB4Tunnel"]),
         ("硬件类型", ["USBKeyHardwareType","built_in"]),
         ("控制器驱动", ["Driver","host_controller","host_controller_driver"]),
-        ("PCI 厂商 ID", ["pci_vendor_id"]), ("PCI 设备 ID", ["pci_device_id"]),
-        ("PCI 修订", ["pci_revision_id"]), ("序列号", ["USBDeviceKeySerialNumber", "serial_num","serial_number"])
+        ("序列号", ["USBDeviceKeySerialNumber", "serial_num","serial_number"])
     ]
     for (name, keys) in metadata {
         if let value = keys.compactMap({ r.usbString($0) }).first {
             fields.append(HWField(name, value, sensitive: name == "序列号"))
         }
     }
+    fields += usbControllerPCI(r)
     let items = (r["_items"] as? [USBProps] ?? []).map { usbReportFallback($0, controller: false) }
     var groups = [HWGroup("USB 系统报告", fields)]
     let budget = usbBudget([:],r)

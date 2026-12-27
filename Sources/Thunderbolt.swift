@@ -200,6 +200,7 @@ private func tbCable(_ port: TBEntry, cio: TBEntry?) -> HWNode? {
         var fields = [HWField("类型", kind), HWField("厂商 ID", tbHex(p["Vendor ID"])),
                       HWField("产品 ID", tbHex(p["Product ID"])), HWField("bcdDevice", tbHex(meta["bcdDevice"])),
                       HWField("PD 规范修订值", tbText(p["Specification Revision"]))]
+        fields += HardwareVendors.fields(.usb, id:p["Vendor ID"], label:"USB VID 持有者")
         if let words = meta["VDOs"] as? [Data] {
             fields += words.enumerated().map { i, word in HWField("VDO \(i+1)（原始字节）", tbText(word)) }
         }

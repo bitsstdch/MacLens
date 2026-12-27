@@ -239,6 +239,29 @@ private enum StorageScan {
         return result
     }
 
+    // Keep binary NAND IDs byte-for-byte, even when an ID happens to
+    // be printable ASCII (e.g. 0x2C). Never decode NVMe VID as a NAND ID.
+    static func flashIdentity(_ nand: DiskMap) -> [HWField] {
+        func raw(_ value: Any?) -> String {
+            if let bytes = value as? Data {
+                return bytes.map { String(format:"%02X", $0) }.joined(separator:" ")
+            }
+            if let list = value as? [Any] { return list.map(raw).joined(separator:" · ") }
+            return text(value)
+        }
+        let maker = firstText(nand["vendor-name"],nand["manufacturer-name"],nand["Manufacturer"])
+        let value = nand["manufacturer-id"]
+        var rows = [HWField("闪存厂商",maker), HWField("NAND 名称",text(nand["nand-marketing-name"])),
+                    HWField("芯片 ID",raw(nand["chip-id"])), HWField("闪存厂商 ID 原值",raw(value))]
+        let names: [UInt64:String] = [0x2c:"Micron",0x45:"SanDisk",0x89:"Intel",
+                                     0x98:"Toshiba / Kioxia",0xad:"SK hynix",0xec:"Samsung"]
+        if maker.isEmpty, !(value is NSNumber && CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID()),
+           (value as? Data)?.count ?? 1 == 1, let code = number(value), let label = names[code] {
+            rows.append(HWField("NAND 候选厂商",label + "（仅按单字节 ID 推测）"))
+        }
+        return rows.filter { !$0.value.isEmpty }
+    }
+
     static func block(_ disk: Entry, profiles: [DiskMap], cardInfo: [DiskMap], apfs: [DiskMap]) -> HWNode? {
         let p = disk.properties
         let proto = p["Protocol Characteristics"] as? DiskMap ?? [:]
@@ -296,6 +319,7 @@ private enum StorageScan {
             transport += [HWField("USB 连接速率", speed), HWField("USB 名称", text(u["USB Product Name"])),
                           HWField("USB 厂商", text(u["USB Vendor Name"])), HWField("VID", hex(u["idVendor"])),
                           HWField("PID", hex(u["idProduct"])), HWField("位置 ID", hex(u["locationID"], 8))]
+            transport += HardwareVendors.fields(.usb, id: u["idVendor"], label: "USB VID 持有者")
             if let interface = ancestors.first(where: { $0.kind == "IOUSBHostInterface" }) {
                 let code = hex(interface.properties["bInterfaceProtocol"], 2)
                 transport.append(HWField("传输协议", ["0x50":"Bulk-Only Transport (0x50)", "0x62":"UAS (0x62)"][code] ?? code))
@@ -326,7 +350,7 @@ private enum StorageScan {
         let capacity = bytes(m["Size"], short: true)
         groups.append(HWGroup("设备与介质", [
             HWField("介质状态", mediumState), HWField("物理磁盘", bsd), HWField("容量", bytes(m["Size"])),
-            HWField("设备型号", model), HWField("厂商", text(parent["Vendor Name"] ?? device["Vendor Name"])),
+            HWField("设备型号", model), HWField("厂商", firstText(parent["Vendor Name"],device["Vendor Name"],parent["Manufacturer"],device["Manufacturer"],profile["device_vendor"])),
             HWField("固件版本", text(parent["Firmware Revision"] ?? device["Product Revision Level"] ?? profile["device_revision"])),
             HWField("序列号", serial, sensitive: true),
             HWField("分区表", text(m["Content"])), HWField("固态存储", text(info["SolidState"])),
@@ -339,7 +363,7 @@ private enum StorageScan {
             HWField("控制器类", controller?.kind ?? ""), HWField("芯片组", text(parent["Chipset Name"])),
             HWField("NVMe 版本", text(parent["NVMe Revision Supported"])), HWField("NAND 状态", text(parent["AppleNANDStatus"])),
             HWField("控制器报告容量", bytes(nand["capacity"]))
-        ] + fields(nand, [("vendor-name","闪存厂商"), ("nand-marketing-name","NAND 名称"), ("chip-id","芯片 ID"), ("manufacturer-id","厂商 ID 原始字节"), ("default-bits-per-cell","默认每单元位数"), ("num-bus","总线数量"), ("dies-per-bus","各总线 Die 数"), ("page-size","页大小 (B)"), ("sec-per-page","每页扇区"), ("Encryption Type","控制器加密类型"), ("msp-version","MSP 版本")])))
+        ] + flashIdentity(nand) + fields(nand, [("default-bits-per-cell","默认每单元位数"), ("num-bus","总线数量"), ("dies-per-bus","各总线 Die 数"), ("page-size","页大小 (B)"), ("sec-per-page","每页扇区"), ("Encryption Type","控制器加密类型"), ("msp-version","MSP 版本")])))
         let stats = layer?.properties["Statistics"] as? DiskMap ?? [:]
         if media != nil {
             groups.append(HWGroup("块设备统计 · 驱动本次运行累计", [
@@ -360,11 +384,13 @@ private enum StorageScan {
     }
 
     static func pciIdentity(_ props: DiskMap) -> [HWField] {
-        [HWField("PCI 厂商 ID", hex(props["vendor-id"])), HWField("PCI 设备 ID", hex(props["device-id"])),
+        var identity = [HWField("PCI 厂商 ID", hex(props["vendor-id"])), HWField("PCI 设备 ID", hex(props["device-id"])),
          HWField("修订 ID", hex(props["revision-id"], 2)),
          HWField("子系统厂商 ID", hex(props["subsystem-vendor-id"])), HWField("子系统 ID", hex(props["subsystem-id"])),
-         HWField("类别代码", hex(props["class-code"], 6))] +
-        fields(props, [("model","设备型号"), ("Chipset Name","芯片组"), ("Model Number","型号编号"), ("IOName","IOName"), ("compatible","兼容标识")])
+         HWField("类别代码", hex(props["class-code"], 6))]
+        identity += HardwareVendors.fields(.pci, id: props["vendor-id"], label: "PCI 厂商 ID 持有者")
+        identity += HardwareVendors.fields(.pci, id: props["subsystem-vendor-id"], label: "子系统厂商 ID 持有者")
+        return identity + fields(props, [("vendor-name","设备报告的厂商"),("manufacturer","制造商"),("model","设备型号"), ("Chipset Name","芯片组"), ("Model Number","型号编号"), ("IOName","IOName"), ("compatible","兼容标识")])
     }
     // PCIe Link Status and Link Capabilities: bits 3:0 speed, 9:4 width.
     static func pcie(_ raw: Any?, compact: Bool = false) -> String {
@@ -420,7 +446,7 @@ private enum StorageScan {
         let roots = (relations[0] ?? []).map(node)
         return HWNode("PCIe 设备树", subtitle: "\(roots.count) 个根节点 · \(all.count) 个设备与桥", icon: "point.3.connected.trianglepath.dotted", badge: "\(all.count)",
                       groups: valid([HWGroup("PCIe 总线", [HWField("根节点数", "\(roots.count)"), HWField("设备与桥", "\(all.count)"),
-                        HWField("来源", "IORegistry · IOPCIDevice。仅展示本机报告的型号、标识和驱动。"),
+                        HWField("来源", "IORegistry · IOPCIDevice。厂商 ID 持有者来自 macOS 或离线对照表，可能与设备品牌或芯片制造商不同。"),
                         HWField("读数说明", "GT/s 代表单通道传输率，× 后为通道数。多个 PCI 功能可以共用芯片。雷电隧道中桥接器报告的 PCIe 值不能用于推算外部线缆带宽。")]),
                         HWGroup("根节点及下游端口", roots.map { HWField($0.title, $0.badge.isEmpty ? "未报告有效协商值" : $0.badge) })]), children: roots)
     }
@@ -534,3 +560,16 @@ func tbPCIPhysicalMedia() -> [UInt64: [TBPCIDisk]] {
     }
     return byEndpoint
 }
+
+#if DIAGNOSTICS
+func verifyFlashIdentity() {
+    let maker = StorageScan.flashIdentity(["manufacturer-id":Data([0x2c])])
+    precondition(maker.first?.value == "2C" && maker.last?.value.contains("Micron") == true)
+    let mixed = StorageScan.flashIdentity(["manufacturer-id":Data([0x2c,0xec])])
+    precondition(mixed.count == 1 && mixed[0].value == "2C EC")
+    let future = StorageScan.flashIdentity(["vendor-name":"Other Co","manufacturer-id":0xec])
+    precondition(future.count == 2 && future.first?.value == "Other Co")
+    let missing = StorageScan.flashIdentity(["manufacturer-id":0xff])
+    precondition(missing.count == 1)
+}
+#endif

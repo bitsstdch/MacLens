@@ -67,13 +67,13 @@ private func translateP(_ name: String) -> String {
     return map[name] ?? name
 }
 
-func collectPeripherals() -> [HWNode] {
+func collectPeripherals(_ displays: DisplaySnapshot = DisplaySnapshot()) -> [HWNode] {
     var report = PeriRecord()
     let types = ["SPDisplaysDataType", "SPAudioDataType", "SPCameraDataType", "SPBluetoothDataType"]
-    if let data = runCommand("/usr/sbin/system_profiler", ["-json"] + types, timeout: 25),
+    if let data = runCommand("/usr/sbin/system_profiler", ["-json"] + types.dropFirst(), timeout: 25),
        let obj = try? JSONSerialization.jsonObject(with: data) as? PeriRecord { report = obj }
     let batteries = regP("-k", "BatteryPercent")
-    var result = displayNodesP(report.rows(types[0]))
+    var result = displayNodesP(displays.load())
     let controllers = report.rows(types[3])
     for controller in controllers.isEmpty ? [PeriRecord()] : controllers {
         result.append(bluetoothP(controller, batteries))
@@ -152,7 +152,8 @@ private func displayNodesP(_ graphics: [PeriRecord]) -> [HWNode] {
             let kind = [sp.str("spdisplays_connection_type"),sp.str("spdisplays_display_type")].joined(separator:" ").lowercased()
             let panel = id.map { CGDisplayIsBuiltin($0) != 0 } == true ||
                 kind.contains("internal") || kind.contains("built-in") || kind.contains("builtin")
-            screens.append(ScreenP(sp: sp, gpu: gpu.str("_name"), panel: panel))
+            let model = gpu.str("sppci_model")
+            screens.append(ScreenP(sp: sp, gpu: model.isEmpty ? gpu.str("_name") : model, panel: panel))
         }
     }
     if screens.allSatisfy({ $0.sp.displayID != nil }) {
@@ -337,14 +338,21 @@ private func screenP(_ screen: ScreenP, _ hints: [PeriRecord]) -> HWNode {
                     HWField("制造周", d.str("WeekOfManufacture").isEmpty ? sp.str("_spdisplays_display-week") : d.str("WeekOfManufacture")),
                     HWField("序列号", screen.serial.map {String($0)} ?? "", sensitive:true),
                     HWField("EDID UUID", fb.str("EDID UUID"), sensitive:true)]
+    var manufacturer = d.num("LegacyManufacturerID") ?? sp.spHex("_spdisplays_display-vendor-id")
     if let edid = link["EDID"] as? Data, edid.count >= 128 {
         let bytes = Array(edid)
+        if bytes.starts(with: [0,255,255,255,255,255,255,0]), bytes.prefix(128).reduce(UInt8.zero, &+) == 0 {
+            let code = Int(bytes[8]) << 8 | Int(bytes[9])
+            if manufacturer != code { identity.append(HWField("EDID 厂商 ID", String(format:"0x%04X", code))) }
+            manufacturer = code
+        }
         let valid = bytes.count == 128 * (Int(bytes[126]) + 1) &&
             stride(from: 0, to: bytes.count, by: 128).allSatisfy { bytes[$0..<$0+128].reduce(UInt8.zero, &+) == 0 }
         identity += [HWField("EDID 版本","\(bytes[18]).\(bytes[19])"), HWField("EDID 长度","\(bytes.count) 字节"),
                      HWField("块校验和", valid ? "全部通过" : "不完整或异常"),
                      HWField("EDID 原始数据", bytes.map {String(format:"%02X", $0)}.joined(separator:" "), sensitive:true)]
     }
+    identity += HardwareVendors.fields(.edid, id: manufacturer, label: "PnP 代码持有者")
     groups.append(groupP("设备标识", identity))
     var driver = driversP(fb)
     driver += [HWField("驱动匹配项", fb.str("IONameMatched")), HWField("DCP 索引", fb.str("DCPIndex")),
@@ -369,6 +377,8 @@ private func bluetoothP(_ report: PeriRecord, _ batteries: [PeriRecord]) -> HWNo
                   HWField("厂商 ID", ctrl.str("controller_vendorID")), HWField("产品 ID", ctrl.str("controller_productID")),
                   HWField("可被发现", translateP(ctrl.str("controller_discoverable"))),
                   HWField("服务", ctrl.str("controller_supportedServices")), HWField("地址", ctrl.str("controller_address"), sensitive:true)]
+    fields += HardwareVendors.bluetoothFields(vendorID: ctrl["controller_vendorID"], source: ctrl["controller_vendorIDSource"],
+                                               companyID: ctrl["controller_companyID"])
     if ctrl.isEmpty { fields.append(HWField("状态","系统报告未提供蓝牙控制器详情")) }
     var children: [HWNode] = []
     for data in connected {
@@ -391,6 +401,8 @@ private func bluetoothP(_ report: PeriRecord, _ batteries: [PeriRecord]) -> HWNo
                           HWField("左耳序列号",device.str("device_serialNumberLeft"), sensitive:true),
                           HWField("右耳序列号",device.str("device_serialNumberRight"), sensitive:true),
                           HWField("充电盒固件",device.str("device_caseVersion"))]
+            detail += HardwareVendors.bluetoothFields(vendorID: device["device_vendorID"], source: device["device_vendorIDSource"],
+                                                       companyID: device["device_companyID"])
             if let rssi = device.num("device_rssi") { detail.append(HWField("接收信号强度","\(rssi) dBm")) }
             var power = [HWField]()
             for (key,title) in [("device_batteryLevelMain","电量"),("device_batteryLevelLeft","左耳电量"),
@@ -590,6 +602,11 @@ private func hidGroupP(_ records: [PeriRecord], _ batteries: [PeriRecord], _ sen
                        HWField("位置 ID",device.hex("LocationID",8), sensitive:privateName),
                        HWField("版本号",device.hex("VersionNumber")), HWField("序列号",device.str("SerialNumber"),sensitive:true),
                        HWField("声明报告频率",declared)]
+        if transport.uppercased() == "USB" {
+            details += HardwareVendors.fields(.usb, id: device["VendorID"], label: "USB VID 持有者")
+        } else if privateName {
+            details += HardwareVendors.bluetoothFields(vendorID: device["VendorID"], source: device["VendorIDSource"])
+        }
         if let battery = batteries.first(where: { $0.str("Product") == product && $0.num("LocationID") == device.num("LocationID") }),
            let pct = battery.num("BatteryPercent"), (0...100).contains(pct) { details.append(HWField("电量", "\(pct)%")) }
         var groups = [groupP("HID 设备",details)]

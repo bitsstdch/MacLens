@@ -37,14 +37,14 @@ enum Area: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
     static let hardware: [Area] = [.core, .thunderbolt, .usb, .network, .peripherals, .storage, .power, .drivers]
-    func read() -> [HWNode] {
+    func read(displays: DisplaySnapshot = DisplaySnapshot()) -> [HWNode] {
         switch self {
         case .overview, .live: return []
-        case .core: return collectCore()
+        case .core: return collectCore(displays)
         case .thunderbolt: return collectThunderbolt()
         case .usb: return collectUSB()
         case .network: return collectNetwork()
-        case .peripherals: return collectPeripherals()
+        case .peripherals: return collectPeripherals(displays)
         case .storage: return collectStorage()
         case .power: return collectPower()
         case .drivers: return collectDrivers()
@@ -210,7 +210,7 @@ final class Inventory: ObservableObject {
             self?.schedule(Set(Area.hardware))
         })
         tokens.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.schedule([.peripherals, .thunderbolt])
+            self?.schedule([.core, .peripherals, .thunderbolt])
         })
     }
     func schedule(_ tabs: Set<Area>) {
@@ -226,6 +226,7 @@ final class Inventory: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
     }
     func reload(_ areas: [Area] = Area.hardware, retry: Bool = false) {
+        let displays = DisplaySnapshot()
         for area in areas {
             if loading.contains(area) {
                 if retry { pending.insert(area) }
@@ -233,7 +234,7 @@ final class Inventory: ObservableObject {
             }
             loading.insert(area)
             workers.addOperation { [weak self] in
-                let read = area.read()
+                let read = area.read(displays:displays)
                 let roots = [.drivers, .usb].contains(area) ? read : read.map(augment)
                 let section = SectionData(area, roots)
                 DispatchQueue.main.async { [weak self] in

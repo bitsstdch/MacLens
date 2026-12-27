@@ -4,6 +4,7 @@
 import Foundation
 import Darwin
 import IOKit
+import Metal
 
 // Read selected properties from the device tree. Never open a device or user client.
 private final class CoreEntry {
@@ -53,21 +54,29 @@ private final class CoreEntry {
     var driver: CoreEntry? { children(kIOServicePlane).first { $0["CFBundleIdentifier"] != nil } }
 }
 
-private func coreString(_ value: Any?) -> String? {
+func coreString(_ value: Any?) -> String? {
     if let s = value as? String {
         let text = s.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
     if let n = value as? NSNumber { return n.stringValue }
     guard let data = value as? Data, !data.isEmpty else { return nil }
-    let strings = data.split(separator: 0).compactMap { String(data: $0, encoding: .utf8) }
+    let parts = data.split(separator: 0)
+    let strings = parts.compactMap { String(data: $0, encoding: .utf8) }
+    guard parts.count == strings.count else { return nil }
     guard !strings.isEmpty, !strings.contains(where: { $0.rangeOfCharacter(from: .controlCharacters) != nil }) else { return nil }
     return strings.joined(separator: " · ")
 }
 
-private func coreInt(_ value: Any?) -> Int? {
-    if let n = value as? NSNumber { return n.intValue }
-    if let s = value as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+func coreInt(_ value: Any?) -> Int? {
+    if let n = value as? NSNumber {
+        guard CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        return Int(n.stringValue) ?? Int(exactly:n.doubleValue)
+    }
+    if let s = value as? String {
+        let text = s.trimmingCharacters(in:.whitespacesAndNewlines)
+        return text.lowercased().hasPrefix("0x") ? Int(text.dropFirst(2),radix:16) : Int(text)
+    }
     guard let data = value as? Data, (1...8).contains(data.count) else { return nil }
     let n = data.reversed().reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
     return Int(exactly: n)
@@ -81,27 +90,27 @@ private func coreSys(_ key: String) -> Data? {
     return status == 0 ? value.prefix(size) : nil
 }
 private func coreNum(_ key: String) -> Int? { coreInt(coreSys(key)) }
-private func corePositive(_ n: Int?) -> Int? { n.flatMap { $0 > 0 ? $0 : nil } }
+func corePositive(_ n: Int?) -> Int? { n.flatMap { $0 > 0 ? $0 : nil } }
 private func coreCount(_ key: String) -> Int? { corePositive(coreNum(key)) }
 private func coreHex(_ n: Int) -> String { "0x" + String(n, radix: 16, uppercase: true) }
-private func coreBytes(_ bytes: Int) -> String {
+func coreBytes(_ bytes: Int) -> String {
     for (unit, scale) in [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] where bytes >= scale {
         if bytes % scale == 0 { return "\(bytes / scale) \(unit)" }
         return String(format: "%.2f %@", Double(bytes) / Double(scale), unit)
     }
     return "\(bytes) B"
 }
-private func coreGroup(_ title: String, _ fields: HWField?...) -> HWGroup {
+func coreGroup(_ title: String, _ fields: HWField?...) -> HWGroup {
     HWGroup(title, fields.compactMap { $0 })
 }
-private func coreField(_ name: String, _ value: String?, sensitive: Bool = false) -> HWField? {
+func coreField(_ name: String, _ value: String?, sensitive: Bool = false) -> HWField? {
     guard let value, !value.isEmpty else { return nil }
     return HWField(name, value, sensitive: sensitive)
 }
-private func coreNumber(_ name: String, _ n: Int?, suffix: String = "") -> HWField? {
+func coreNumber(_ name: String, _ n: Int?, suffix: String = "") -> HWField? {
     coreField(name, n.map { String($0) + suffix })
 }
-private func coreJoined(_ values: String?...) -> String {
+func coreJoined(_ values: String?...) -> String {
     values.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
 }
 
@@ -163,7 +172,8 @@ private struct CoreClocks {
 
     func frequencyFields(cluster: Int? = nil, type: String) -> [HWField] {
         let domain: Int
-        if let cluster, !type.isEmpty, let id = clusters[cluster], let name = domains[id], name.hasPrefix(type + "CPU") {
+        if let cluster, !type.isEmpty, let id = clusters[cluster], let name = domains[id], name.hasPrefix(type + "CPU"),
+           name.dropFirst(type.count + 3).allSatisfy({ $0.isASCII && $0.isNumber }) {
             domain = id
         } else if cluster == nil, domains.values.filter({ $0 == type }).count == 1,
                   let id = domains.first(where: { $0.value == type })?.key {
@@ -187,66 +197,67 @@ private func coreClockFor(_ entry: CoreEntry, _ clocks: [CoreClocks]) -> CoreClo
     return clocks[0]
 }
 
-// A cluster ID can restart at zero on each die. Keep both dimensions even
-// when the system also supplies a machine-wide logical cluster ID.
-private struct CoreClusterKey: Hashable {
-    let die: Int?
-    let cluster: Int
-}
-
 private func coreCPU(_ chip: String, cpus: [CoreEntry], clocks: [CoreClocks]) -> HWNode {
-    let cores = cpus.flatMap { $0.children() }.filter { $0.isDevice("cpu") }
-    let count = coreCount("hw.physicalcpu") ?? coreCount("hw.physicalcpu_max")
-    let logical = coreCount("hw.logicalcpu") ?? coreCount("hw.ncpu") ?? ProcessInfo.processInfo.processorCount
-    let dies = Set(cores.compactMap { $0.die }).sorted()
-    let indexed = cores.compactMap { cpu -> (CoreClusterKey, CoreEntry)? in
-        guard let cluster = cpu.number("logical-cluster-id") ?? cpu.number("cluster-id") ?? cpu.number("die-cluster-id") else { return nil }
-        return (CoreClusterKey(die: cpu.die, cluster: cluster), cpu)
+    var seen = Set<UInt64>()
+    func cpuChildren(_ root: CoreEntry, die: Int? = nil, depth: Int = 0) -> [CPUCore] {
+        guard depth < 4 else { return [] }
+        let inherited = root.die ?? die
+        return root.children().flatMap { entry -> [CPUCore] in
+            if let id = entry.identifier, !seen.insert(id).inserted { return [] }
+            guard entry.isDevice("cpu") else { return cpuChildren(entry,die:inherited,depth:depth+1) }
+            return [CPUCore { key in
+                if key == "die-id" { return entry.die ?? inherited }
+                return entry[key]
+            }]
+        }
     }
-    let byCluster = Dictionary(grouping: indexed, by: { $0.0 }).mapValues { $0.map { $0.1 } }
-    let reportedClusters = cpus.count == 1 ? corePositive(cpus[0].number("cpu-cluster-count")) : nil
-    var groups = [coreGroup("处理器",
-        HWField("芯片", chip),
+    let records = cpus.flatMap { cpuChildren($0) }
+    let reported = cpus.count == 1 ? cpus[0].number("cpu-cluster-count") : nil
+    let profile = CPUProfile(records, reported:reported, multipleRoots:cpus.count > 1, read:coreSys)
+    let roles = profile.roles
+    let dies = Set(profile.cores.compactMap(\.die)).sorted()
+    let total = profile.count
+    let family = CPUFamily.name(profile.family)
+    let labels = profile.breakdown
+    let coreNames = profile.coreNames
+    let subfamily = coreNum("hw.cpusubfamily")
+    let completeClusters = profile.clusters.allSatisfy { $0.id != nil }
+    let knownClusters = completeClusters ? corePositive(profile.clusters.count) : nil
+    var primary = coreGroup("处理器",
+        HWField("芯片型号", chip),
+        coreField("CPU 家族代号", family),
+        coreField("核心配置", labels ?? coreNames),
+        coreField("核心代号与数量",labels == nil ? nil : coreNames),
+        coreNumber("物理核心", total),
+        coreNumber("当前可用物理核心", profile.available == total ? nil : profile.available),
+        coreNumber("逻辑处理器", profile.threads),
+        coreNumber("核心簇", profile.reportedClusters ?? knownClusters),
+        coreField("晶粒编号", dies.map(String.init).joined(separator:" · ")),
         coreField("指令架构", coreString(coreSys("hw.machine")) ?? (coreNum("hw.optional.arm64") == 1 ? "arm64" : nil)),
-        coreNumber("物理核心", count),
-        coreNumber("逻辑处理器", logical),
-        coreNumber("设备树 CPU 节点", corePositive(cores.count)),
-        coreField("晶粒编号", dies.map(String.init).joined(separator: " · ")),
-        coreNumber("处理器封装", coreCount("hw.packages")),
-        coreNumber("核心簇", reportedClusters ?? corePositive(byCluster.count)),
+        coreNumber("处理器封装", coreCount("hw.packages")))
+    var notes: [String] = []
+    if !records.isEmpty && profile.cores.count != total { notes.append("设备树节点数与系统核心总数不同，按来源分别列出。") }
+    if labels == nil && !profile.levels.isEmpty { notes.append("系统分组数据不完整或与总数不一致。") }
+    if !profile.cores.isEmpty && roles.isEmpty { notes.append("无法唯一对应系统分组，保留原始簇类型。") }
+    if !completeClusters { notes.append("缺少一致的簇编号，单独列出相关核心。") }
+    if !notes.isEmpty { primary.fields.append(HWField("核对结果",notes.joined())) }
+    let metadata = coreGroup("家族标识与系统参数",
+        coreField("CPU 家族编号", profile.family.map { String(format:"0x%08X",UInt32(truncatingIfNeeded:$0)) }),
+        coreField("家族标识", CPUFamily.symbol(profile.family).map { "CPUFAMILY_ARM_" + $0 }),
+        coreNumber("子家族编号",subfamily),
+        coreField("子家族标识",subfamily.flatMap { CPUFamily.subfamilies[$0] }.map { "CPUSUBFAMILY_ARM_" + $0 }),
+        coreField("物理核心数来源",profile.countSource),
+        coreField("CPU 类型",coreNum("hw.cputype").map(coreHex)),
+        coreField("CPU 子类型",coreNum("hw.cpusubtype").map(coreHex)),
+        coreNumber("设备树 CPU 节点", corePositive(records.count)),
+        coreNumber("已禁用或故障节点", corePositive(profile.disabled)),
+        coreNumber("已识别的核心簇", knownClusters),
         coreField("缓存行", coreCount("hw.cachelinesize").map(coreBytes)),
-        coreField("CPU 家族编号", coreNum("hw.cpufamily").map(coreHex)),
         coreField("系统报告频率", coreCount("hw.cpufrequency").map { "\($0 / 1_000_000) MHz" }),
         coreField("系统报告的最高频率", coreCount("hw.cpufrequency_max").map { "\($0 / 1_000_000) MHz" }),
-        coreField("计时时基", coreCount("hw.tbfrequency").map { "\($0) Hz" })
-    )]
-    var levelCount = min(coreCount("hw.nperflevels") ?? 0, 64)
-    // Some releases expose the individual perflevel keys without nperflevels.
-    if levelCount == 0 {
-        while levelCount < 64 && (coreCount("hw.perflevel\(levelCount).physicalcpu") ??
-                                 coreCount("hw.perflevel\(levelCount).physicalcpu_max")) != nil { levelCount += 1 }
-    }
-    var descriptions = [String]()
-    var levels = [(String, Int, Int)]()
-    for index in 0..<max(1, levelCount) {
-        let prefix = levelCount > 0 ? "hw.perflevel\(index)." : "hw."
-        let name = coreString(coreSys(prefix + "name")) ?? (levelCount > 0 ? "性能层级 \(index)" : "核心")
-        let title = ["Super": "超级核心", "Performance": "性能核心", "Efficiency": "能效核心"][name] ?? name
-        let size = coreCount(prefix + "physicalcpu") ?? coreCount(prefix + "physicalcpu_max")
-        let l2 = coreCount(prefix + "l2cachesize")
-        if let size, levelCount > 0 { descriptions.append("\(size) 个\(title)") }
-        if levelCount > 0, let size, let l2 { levels.append((title, size, l2)) }
-        groups.append(coreGroup(title + "与缓存",
-            coreField("系统分组", levelCount > 0 ? "\(name) · perflevel\(index)" : nil),
-            coreNumber("物理核心", size),
-            coreNumber("逻辑处理器", coreCount(prefix + "logicalcpu") ?? coreCount(prefix + "logicalcpu_max")),
-            coreField("L1 指令缓存", coreCount(prefix + "l1icachesize").map(coreBytes)),
-            coreField("L1 数据缓存", coreCount(prefix + "l1dcachesize").map(coreBytes)),
-            coreField("L2 缓存", l2.map(coreBytes)),
-            coreNumber("每组 L2 共享核心数", coreCount(prefix + "cpusperl2")),
-            coreField("L3 缓存", coreCount(prefix + "l3cachesize").map(coreBytes))
-        ))
-    }
+        coreField("计时时基", coreCount("hw.tbfrequency").map { "\($0) Hz" }))
+    let levels = profile.levels.isEmpty ? [CPUClass(-1,coreSys)] : profile.levels
+    var groups = levels.map(\.info) + [metadata]
     let features = ["neon", "arm64", "arm.FEAT_AES", "arm.FEAT_SHA1", "arm.FEAT_SHA256", "arm.FEAT_SHA3", "arm.FEAT_SHA512", "arm.FEAT_CRC32", "arm.FEAT_DotProd", "arm.FEAT_FP16", "arm.FEAT_BF16", "arm.FEAT_I8MM", "arm.FEAT_LSE", "arm.FEAT_LSE2", "arm.FEAT_SME", "arm.FEAT_SME2", "arm.FEAT_SVE", "arm.FEAT_SVE2", "sse4_2", "avx1_0", "avx2_0", "fma", "aes", "bmi1", "bmi2"]
     let supported = features.filter { coreNum("hw.optional." + $0) == 1 }.map { $0.replacingOccurrences(of: "arm.FEAT_", with: "") }
     groups.append(coreGroup("指令集与特性",
@@ -254,46 +265,69 @@ private func coreCPU(_ chip: String, cpus: [CoreEntry], clocks: [CoreClocks]) ->
         coreField("处理器特性", coreString(coreSys("machdep.cpu.features"))),
         coreField("扩展特性", coreString(coreSys("machdep.cpu.leaf7_features")))
     ))
+
+    func clockFields(_ item: CPUCluster) -> [HWField] {
+        guard profile.uniqueCPUs, item.id != nil, let kind = item.kind, !kind.isEmpty else { return [] }
+        let candidates = clocks.filter { clock in
+            if let die = clock.pmgr?.die { return die == item.die }
+            return clocks.count == 1
+        }
+        guard candidates.count == 1, let chosen = candidates.first else { return [] }
+        let die = chosen.pmgr?.die
+        let path: KeyPath<CPUCore,Int?> = die != nil && item.common(\.localCluster) != nil ? \.localCluster : \.cluster
+        guard let id = item.common(path) else { return [] }
+        let peers = profile.clusters.filter { die == nil || $0.die == die }
+        guard peers.filter({ $0.common(path) == id }).count == 1 else { return [] }
+        return chosen.frequencyFields(cluster:id, type:kind)
+    }
+
+    func cpuNode(_ core: CPUCore, role: String?) -> HWNode {
+        let number = core.number.map { "CPU \($0)" } ?? core.name ?? "CPU"
+        let code = CPUFamily.coreName(profile.family,compatible:core.compatible)
+        let data = coreGroup("单个核心",
+            coreField("CPU 家族代号", family), coreField("系统分组", role), coreField("核心代号（家族与设备树匹配）",code),
+            coreField("设备树节点",core.name),
+            coreNumber("逻辑 CPU 编号",core.logical), coreNumber("CPU 编号",core.physical),
+            coreNumber("晶粒编号",core.die), coreField("簇类型",core.kind),
+            coreNumber("逻辑簇编号",core.logicalCluster), coreNumber("簇编号",core.cluster),
+            coreNumber("晶粒内簇编号",core.localCluster), coreNumber("簇内核心编号",core.slot),
+            coreNumber("L2 缓存编号",core.cacheID), coreField("L2 缓存",core.l2.map(coreBytes)),
+            coreField("设备树启动状态",core.state), coreField("设备树 status", core.status),
+            coreField("驱动匹配标识",core.compatible))
+        return HWNode(number,subtitle:coreJoined(role ?? core.kind.map { "\($0) 类核心" },code),
+                      icon:"cpu",groups:[data])
+    }
+
     var nodes: [HWNode] = []
-    let ordered = byCluster.keys.sorted { ($0.die ?? -1, $0.cluster) < ($1.die ?? -1, $1.cluster) }
-    for key in ordered {
-        let id = key.cluster
-        guard let members = byCluster[key], let head = members.first else { continue }
-        let clusterTitle = (dies.count > 1 ? key.die.map { "晶粒 \($0) · " } ?? "" : "") + "核心簇 \(id)"
-        let kind = head.text("cluster-type") ?? ""
-        let l2 = corePositive(head.number("l2-cache-size"))
-        let kindCount = cores.filter { $0.text("cluster-type") == kind }.count
-        let matching = levels.filter { !kind.isEmpty && $0.1 == kindCount && $0.2 == l2 }
-        let title = matching.count == 1 ? matching[0].0 : (kind.isEmpty ? "核心" : "\(kind) 类核心")
-        let ids = members.compactMap { $0.number("logical-cpu-id") ?? $0.number("cpu-id") }.sorted().map(String.init)
-        let clock = coreClockFor(head, clocks)
-        let cluster = clock?.pmgr?.die == nil ? head.number("cluster-id") : (head.number("die-cluster-id") ?? head.number("cluster-id"))
-        let ambiguous = dies.count > 1 && clock?.pmgr?.die == nil && byCluster.values.filter { $0.first?.number("cluster-id") == cluster }.count > 1
-        let fields = (ambiguous || cluster == nil) ? [] : (clock?.frequencyFields(cluster: cluster, type: kind) ?? [])
+    for item in profile.clusters {
+        let role = item.kind.flatMap { roles[$0] }
+        let title = role ?? item.kind.map { "\($0) 类核心" } ?? "核心"
+        let children = item.members.map { cpuNode($0, role:role) }
+        guard let id = item.id else { nodes += children; continue }
+        let clusterTitle = (dies.count > 1 ? item.die.map { "晶粒 \($0) · " } ?? "" : "") + "核心簇 \(id)"
+        let compat = item.common(\.compatible)
+        let code = CPUFamily.coreName(profile.family,compatible:compat)
         let info = coreGroup("核心簇拓扑",
-            coreNumber("逻辑簇编号", head.number("logical-cluster-id")),
-            coreNumber("簇编号", head.number("cluster-id")),
-            coreNumber("晶粒内簇编号", head.number("die-cluster-id")),
-            coreField("设备树簇类型", kind),
-            coreNumber("晶粒编号", head.number("die-id")),
-            coreField("逻辑 CPU 编号", ids.joined(separator: " · ")),
-            coreField("内核兼容标识", head.text("compatible")),
-            coreField("簇内 L2 缓存", l2.map(coreBytes))
-        )
+            coreField("系统分组",role),
+            coreField("分组依据",role == nil ? nil : "核心总数与 L2 缓存唯一匹配"),
+            coreField("核心代号（家族与设备树匹配）",code),
+            coreNumber("逻辑簇编号",item.common(\.logicalCluster)), coreNumber("簇编号",item.common(\.cluster)),
+            coreNumber("晶粒内簇编号",item.common(\.localCluster)),
+            coreField("设备树簇类型",item.kind),coreNumber("晶粒编号",item.die),
+            coreField("逻辑 CPU 编号",item.ids), coreField("簇内 L2 缓存",item.l2.map(coreBytes)),
+            coreField("驱动匹配标识",compat),
+            coreField("标识说明",compat != nil && code == nil ? "系统可沿用早期驱动匹配名，当前核心代号未确认。" : nil))
+        let fields = clockFields(item)
         let speed = fields.first?.value
-        nodes.append(HWNode(clusterTitle + " · " + title, subtitle: coreJoined(head.text("compatible")?.components(separatedBy: " · ").first, speed),
-                            icon: "cpu", badge: "\(members.count) 核",
-                            groups: [info, HWGroup("动态频率档位", fields)].filter { !$0.fields.isEmpty }))
-        groups[0].fields.append(HWField(clusterTitle, coreJoined("\(members.count) 个\(title)", speed.map { "固件档位 " + $0 })))
+        nodes.append(HWNode(clusterTitle + " · " + title,subtitle:coreJoined(code,speed),
+            icon:"cpu",badge:"\(item.members.count) 核",
+            groups:[info,HWGroup("固件频率档位",fields)].filter { !$0.fields.isEmpty },children:children))
+        primary.fields.append(HWField(clusterTitle,coreJoined("\(item.members.count) 个\(title)",code,speed)))
     }
-    if descriptions.isEmpty {
-        let kinds = Dictionary(grouping: cores.compactMap { $0.text("cluster-type") }, by: { $0 })
-        descriptions = kinds.keys.sorted().compactMap { kind in kinds[kind].map { "\($0.count) 个 \(kind) 类核心" } }
-    }
-    let badge = count.map { "\($0) 核" } ?? "\(logical) 线程"
-    return HWNode("中央处理器 CPU", subtitle: descriptions.isEmpty ? chip : descriptions.joined(separator: " · "),
-                  icon: "cpu", badge: badge,
-                  groups: groups.filter { !$0.fields.isEmpty }, children: nodes)
+    let badge = total.map { "\($0) 核" } ?? profile.threads.map { "\($0) 线程" } ?? ""
+    groups.insert(primary,at:0)
+    return HWNode("中央处理器 CPU",subtitle:labels ?? coreNames ?? coreJoined(chip,family),icon:"cpu",badge:badge,
+                  groups:groups.filter { !$0.fields.isEmpty },children:nodes)
 }
 
 private func coreMemorySnapshot() -> HWGroup {
@@ -323,104 +357,400 @@ private func coreMemorySnapshot() -> HWGroup {
     return HWGroup("内存快照 · 各项可能重叠", fields)
 }
 
+// Device-tree DRAM IDs and SPD module IDs have different encodings. Keep
+// both sources, including disagreements, and never infer a type from a SoC.
+private struct CoreMemoryReport {
+    typealias Record = [String: Any]
+    let rows: [Record]
+    let modules: [Record]
+    let treeVendor: String?
+    let treeType: String?
+    let vendorID: Int?
+
+    init(_ banks: [Record], vendor: Any?, type: Any?, id: Any?) {
+        var all = [Record](), leaves = [Record]()
+        func visit(_ row: Record, nested: Bool) {
+            all.append(row)
+            let children = row["_items"] as? [Record] ?? []
+            if children.isEmpty && (nested || banks.count > 1 || row["dimm_size"] != nil ||
+                                   row["dimm_part_number"] != nil || row["dimm_serial_number"] != nil) {
+                leaves.append(row)
+            }
+            for child in children { visit(child, nested: true) }
+        }
+        for bank in banks { visit(bank, nested: false) }
+        rows = all
+        modules = leaves
+        treeVendor = Self.words(vendor)
+        treeType = Self.words(type)
+        if let n = id as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
+            vendorID = nil
+        } else if let s = id as? String, s.lowercased().hasPrefix("0x") {
+            vendorID = Int(s.dropFirst(2), radix:16)
+        } else {
+            vendorID = coreInt(id).flatMap { $0 >= 0 ? $0 : nil }
+        }
+    }
+
+    // Only strings can supply a manufacturer or a technology name. A binary
+    // enum in dram-type must not become a control character or a guessed type.
+    static func words(_ value: Any?) -> String? {
+        guard !(value is NSNumber), let s = coreString(value)?.trimmingCharacters(in:.whitespacesAndNewlines),
+              !["", "unknown", "dimm_unknown", "dimm_empty", "not available", "n/a", "未报告", "未知", "—", "-"].contains(s.lowercased()),
+              s.contains(where: { $0.isLetter }) else { return nil }
+        return s
+    }
+    func values(_ key: String) -> [String] {
+        var seen = Set<String>()
+        return rows.flatMap { row -> [String] in
+            guard let value = row[key] else { return [] }
+            let raw = value as? [Any] ?? [value]
+            return raw.compactMap(Self.words)
+        }.filter { seen.insert($0.lowercased()).inserted }
+    }
+    // Only decode explicit, bank-prefixed SPD IDs in the DIMM manufacturer
+    // field. Leave unrecognized and longer non-padding identifiers untouched.
+    static func moduleVendor(_ value: String) -> String {
+        guard value.lowercased().hasPrefix("0x"), value.count >= 6, value.count.isMultiple(of:2),
+              value.dropFirst(6).allSatisfy({ $0 == "0" }),
+              let code = Int(value.dropFirst(2).prefix(4), radix:16) else { return value }
+        return [0x80CE:"Samsung", 0x80AD:"SK hynix", 0x802C:"Micron",
+                0x0198:"Kingston", 0x02FE:"Elpida"][code] ?? value
+    }
+    var types: [String] { values("dimm_type") }
+    var vendors: [String] { values("dimm_manufacturer") }
+    var technology: String? { types.isEmpty ? treeType : types.joined(separator:" · ") }
+    var fallbackVendor: String? {
+        guard vendors.isEmpty, treeVendor == nil, let id = vendorID, let type = treeType ?? technology,
+              type.uppercased().hasPrefix("LPDDR"), !type.contains("·") else { return nil }
+        // LPDDR MR5 manufacturer identifiers. The device tree does not state
+        // its encoding explicitly, so this is always labeled a candidate.
+        return [1:"Samsung", 2:"Qimonda", 3:"Elpida", 4:"Etron", 5:"Nanya", 6:"SK hynix",
+                7:"Mosel", 8:"Winbond", 9:"ESMT", 254:"Numonyx", 255:"Micron"][id]
+    }
+    var brand: String? {
+        var seen = Set<String>()
+        let names = vendors.map(Self.moduleVendor).filter { seen.insert($0.lowercased()).inserted }.filter { !$0.lowercased().hasPrefix("0x") }
+        if !names.isEmpty { return names.joined(separator:" · ") }
+        return treeVendor
+    }
+}
+
 private func coreMemory(_ banks: [[String: Any]], capacity: String, chosen: CoreEntry?, product: CoreEntry?, controllers: [CoreEntry]) -> HWNode {
-    let modules = banks.flatMap { bank -> [[String: Any]] in
-        if let items = bank["_items"] as? [[String: Any]], !items.isEmpty { return items }
-        return banks.count > 1 ? [bank] : []
-    }
-    func values(_ key: String) -> String? {
-        let result = Set((banks + modules).compactMap { coreString($0[key]) }).sorted()
-        return result.isEmpty ? nil : result.joined(separator: " · ")
-    }
-    let type = values("dimm_type") ?? chosen?.text("dram-type")
-    let brand = values("dimm_manufacturer") ?? chosen?.text("dram-vendor")
+    let report = CoreMemoryReport(banks, vendor:chosen?["dram-vendor"], type:chosen?["dram-type"], id:chosen?["dram-vendor-id"])
     let ramBytes = coreCount("hw.memsize") ?? Int(exactly: ProcessInfo.processInfo.physicalMemory)
     var groups = [coreGroup("物理内存",
-        HWField("内存", capacity), coreField("类型", type), coreField("制造商", brand),
-        coreField("内存速度", values("dimm_speed")),
+        HWField("内存", capacity),
+        coreField("类型 · 系统报告", report.types.joined(separator:" · ")),
+        coreField("制造商 · 系统报告", report.vendors.joined(separator:" · ")),
+        coreField("内存速度 · 系统报告", report.values("dimm_speed").joined(separator:" · ")),
+        coreField("类型 · 设备树", report.treeType),
+        coreField("制造商 · 设备树", report.treeVendor),
+        coreField("DRAM 厂商编号 · 设备树", report.vendorID.map(coreHex)),
+        coreField("候选厂商 · 按 LPDDR MR5 推测", report.fallbackVendor),
         coreField("可升级", product?.number("upgradeable-memory").flatMap { [0:"否", 1:"是"][$0] }),
         coreField("总字节数", corePositive(ramBytes).map { "\($0) B" }),
         coreField("系统可用总量", coreCount("hw.memsize_usable").map(coreBytes)),
         coreField("内存页大小", coreCount("hw.pagesize").map(coreBytes)),
-        coreField("DRAM 厂商编号", chosen?.number("dram-vendor-id").map(coreHex)),
         coreNumber("DRAM ECC 标志", chosen?.number("dram-ecc")),
         coreField("DRAM ECC 模式", chosen?.text("dram-ecc-mode"))
     )]
-    for mcc in controllers {
+    for (i,mcc) in controllers.enumerated() {
         let driver = mcc.driver
-        let suffix = controllers.count > 1 ? " · " + mcc.name : ""
+        let suffix = controllers.count > 1 ? " \(i + 1) · " + mcc.name : ""
         groups.append(coreGroup("内存与缓存控制器" + suffix,
-        coreNumber("晶粒编号", mcc.die),
-        coreField("兼容标识", mcc.text("compatible")),
-        coreField("控制器驱动", driver?.text("IOClass")),
-        coreField("驱动标识符", driver?.text("CFBundleIdentifier")),
-        coreNumber("AMCC 数量字段", mcc.number("amcc-count")),
-        coreField("AMCC 使能掩码", mcc.number("amcc-enable-mask").map(coreHex)),
-        coreNumber("每个 AMCC 的 DCS 数量", mcc.number("dcs-count-per-amcc"))
+            coreNumber("晶粒编号", mcc.die),
+            coreField("兼容标识", mcc.text("compatible")),
+            coreField("控制器驱动", driver?.text("IOClass")),
+            coreField("驱动标识符", driver?.text("CFBundleIdentifier")),
+            coreNumber("AMCC 数量字段", mcc.number("amcc-count")),
+            coreField("AMCC 使能掩码", mcc.number("amcc-enable-mask").map(coreHex)),
+            coreNumber("每个 AMCC 的 DCS 数量", mcc.number("dcs-count-per-amcc"))
         ))
     }
-    for bank in modules {
-        groups.append(coreGroup(coreString(bank["_name"]) ?? "内存插槽",
+    for (i,bank) in report.modules.enumerated() {
+        let id = CoreMemoryReport.words(bank["dimm_manufacturer"])
+        let name = id.map(CoreMemoryReport.moduleVendor)
+        groups.append(coreGroup(coreString(bank["_name"]) ?? "内存记录 \(i + 1)",
             coreField("容量", coreString(bank["dimm_size"])),
             coreField("类型", coreString(bank["dimm_type"])),
             coreField("速度", coreString(bank["dimm_speed"])),
-            coreField("制造商", coreString(bank["dimm_manufacturer"])),
+            coreField("制造商", id),
+            coreField("SPD 厂商标识解码", id == name ? nil : name),
             coreField("料号", coreString(bank["dimm_part_number"])),
             coreField("序列号", coreString(bank["dimm_serial_number"]), sensitive: true)
         ))
     }
     groups.append(coreMemorySnapshot())
-    return HWNode("内存", subtitle: coreJoined(brand, type), icon: "memorychip", badge: capacity, groups: groups.filter { !$0.fields.isEmpty })
+    return HWNode("内存", subtitle: coreJoined(report.brand, report.technology), icon: "memorychip", badge: capacity, groups: groups.filter { !$0.fields.isEmpty })
+}
+
+#if DIAGNOSTICS
+func verifyMemoryProfiles() {
+    typealias M = CoreMemoryReport
+    let devices: [M.Record] = [["dimm_manufacturer":"0x80AD0000", "dimm_type":"LPDDR4X"],
+                               ["dimm_manufacturer":"Micron", "dimm_type":"LPDDR5X"]]
+    let mixed = M([["_items":[["_items":devices]]]],vendor:nil,type:nil,id:nil)
+    precondition(mixed.modules.count == 2 && mixed.brand == "SK hynix · Micron")
+    precondition(mixed.technology == "LPDDR4X · LPDDR5X" && mixed.fallbackVendor == nil)
+    let tree = M([["dimm_manufacturer":"unknown"]],vendor:Data("Other Vendor\0".utf8),type:"LPDDR6",id:1)
+    precondition(tree.brand == "Other Vendor" && tree.technology == "LPDDR6" && tree.fallbackVendor == nil)
+    let unrecognized = M([],vendor:nil,type:"LPDDR5",id:0x72)
+    precondition(unrecognized.brand == nil && unrecognized.vendorID == 0x72)
+    precondition(M([],vendor:nil,type:"LPDDR5",id:Data([6,0,0,0])).fallbackVendor == "SK hynix")
+    precondition(M([],vendor:nil,type:"LPDDR4X",id:"0x01").fallbackVendor == "Samsung")
+    precondition(M([],vendor:nil,type:"DDR5",id:1).brand == nil && M([],vendor:nil,type:nil,id:1).brand == nil)
+    precondition(M.moduleVendor("0x80CE") == "Samsung" && M.moduleVendor("0x802C") == "Micron")
+    precondition(M.moduleVendor("0xABCD") == "0xABCD")
+    precondition(M([["dimm_type":"LPDDR5X", "dimm_manufacturer":"NewCo"]],vendor:nil,type:"LPDDR4",id:1).brand == "NewCo")
+    print("PASS memory: nested profiles, multiple vendors, typed IDs, unknown vendors")
+}
+#endif
+
+// The model reported by macOS, AGX driver family, Metal device class,
+// configuration variant and USC generation are independent identifiers.
+private enum GPUFacts {
+    typealias Map = [String: Any]
+
+    static func unsigned(_ value: Any?) -> UInt64? {
+        if let n = value as? NSNumber {
+            guard CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+            return UInt64(n.stringValue)
+        }
+        if let bytes = value as? Data, (1...8).contains(bytes.count) {
+            return bytes.reversed().reduce(0) { ($0 << 8) | UInt64($1) }
+        }
+        guard let text = coreString(value)?.lowercased() else { return nil }
+        if text.hasPrefix("0x") { return UInt64(text.dropFirst(2), radix:16) }
+        return UInt64(text)
+    }
+
+    static func count(_ value: Any?) -> Int? {
+        var input = value
+        if let s = value as? String {
+            let trimmed = s.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+            for suffix in [" cores", " core", "-core", "核", "核心"] where trimmed.hasSuffix(suffix) {
+                input = String(trimmed.dropLast(suffix.count))
+                break
+            }
+        }
+        guard let n = unsigned(input), n > 0, n < UInt16.max else { return nil }
+        return Int(n)
+    }
+
+    static func counts(_ report: Map, _ driver: Any?, _ tree: Any?, _ config: Map) -> [(String,Int)] {
+        let fields: [(String,Any?)] = [
+            ("系统报告 · sppci_cores", report["sppci_cores"]),
+            ("系统报告 · spdisplays_cores", report["spdisplays_cores"]),
+            ("IOAccelerator · gpu-core-count", driver),
+            ("设备树 · gpu-core-count", tree),
+            ("驱动配置 · num_cores", config["num_cores"])
+        ]
+        return fields.compactMap { source, raw in count(raw).map { (source, $0) } }
+    }
+
+    static func architectureCode(_ architecture: String?) -> String? {
+        guard let raw = architecture?.lowercased(),
+              raw.range(of: #"^applegpu_g[0-9]+[a-z0-9]*$"#,options:.regularExpression) != nil else { return nil }
+        return String(raw.dropFirst("applegpu_".count)).uppercased()
+    }
+    static func runtimeName(_ device: MTLDevice?) -> String? {
+        if #available(macOS 14, *) { return device?.architecture.name }
+        return nil
+    }
+    static func metalDetails(_ device: MTLDevice?) -> HWGroup {
+        guard let device else { return HWGroup("Metal",[]) }
+        let architecture = runtimeName(device)
+        // Use the Metal API family numbers directly, without mapping them
+        // to marketing names or inferring hardware codenames from them.
+        let apple: [String] = (1...11).compactMap { n in
+            guard let family = MTLGPUFamily(rawValue: 1000 + n), device.supportsFamily(family) else { return nil }
+            return "Apple \(n)"
+        }
+        return coreGroup("Metal · 运行时设备",
+            HWField("Metal 型号", device.name),
+            coreField("GPU 架构 · MTLArchitecture", architecture),
+            HWField("Metal 注册表 ID", "0x" + String(device.registryID,radix:16,uppercase:true)),
+            coreField("支持的 GPU 功能族", apple.joined(separator:" · ")),
+            HWField("统一内存", device.hasUnifiedMemory ? "是" : "否"),
+            coreNumber("最大线程组内存", corePositive(device.maxThreadgroupMemoryLength), suffix:" B"),
+            coreField("建议工作集上限", Int(exactly:device.recommendedMaxWorkingSetSize).flatMap { corePositive($0) }.map(coreBytes)))
+    }
+
+    static func architecture(_ config: Map, metalClass: String?) -> HWGroup {
+        let deviceCode = metalClass.flatMap { name -> String? in
+            guard name.range(of: #"^AGXG[0-9]+[A-Za-z0-9]*Device$"#,options:.regularExpression) != nil else { return nil }
+            return String(name.dropFirst(3).dropLast(6))
+        }
+        let raw = config["core_mask_list"] as? [Any] ?? []
+        let masks = raw.compactMap(unsigned)
+        let valid = masks.count == raw.count && !masks.isEmpty && !masks.contains(.max)
+        let partitions = count(config["num_mgpus"])
+        return coreGroup("GPU 架构与配置 · IORegistry",
+            coreField("Metal 设备类标识", deviceCode),
+            coreField("图形代际 · gpu_gen", coreString(config["gpu_gen"])),
+            coreField("配置变体 · gpu_var", coreString(config["gpu_var"])),
+            coreField("USC 代际 · usc_gen", coreString(config["usc_gen"])),
+            coreNumber("mGPU 数量 · num_mgpus", partitions),
+            coreField("各掩码置位数", valid ? masks.map { String($0.nonzeroBitCount) }.joined(separator:" + ") : nil),
+            coreField("核心掩码 · core_mask_list", valid ? masks.map { "0x" + String($0,radix:16,uppercase:true) }.joined(separator:" · ") : nil),
+            coreField("说明", partitions != nil || valid ? "mGPU 是驱动报告的分组。晶粒与核心数分别按各自来源读取，不相乘。" : nil))
+    }
+
+    static func model(_ row: Map) -> String? { coreString(row["sppci_model"]) ?? coreString(row["_name"]) }
+    static func vendor(_ row: Map) -> String? {
+        guard let text = coreString(row["spdisplays_vendor"] ?? row["sppci_vendor"]) else { return nil }
+        if let name = HardwareVendors.pciToken(text) { return name }
+        for prefix in ["sppci_vendor_", "spdisplays_vendor_"] where text.hasPrefix(prefix) {
+            return String(text.dropFirst(prefix.count))
+        }
+        return text
+    }
+
+    // An explicit registry ID takes precedence. Only use a unique matching
+    // model when neither side presents a conflicting identity. No index joins.
+    struct Identity {
+        let id: UInt64?
+        let model: String?
+        let vendor: UInt64?
+        init(_ id: UInt64?, _ model: String?, _ vendor: UInt64? = nil) {
+            self.id = id == 0 || id == .max ? nil : id
+            self.model = model?.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator:" ")
+            self.vendor = vendor
+        }
+    }
+    static func pairs(_ reports: [Identity], _ drivers: [Identity]) -> [Int:Int] {
+        func compatible(_ x: Identity, _ y: Identity) -> Bool {
+            if let a = x.vendor, let b = y.vendor, a != b { return false }
+            if let a = x.id, let b = y.id, a != b { return false }
+            return true
+        }
+        var result: [Int:Int] = [:]
+        for (i,row) in reports.enumerated() {
+            guard let id = row.id, reports.filter({ $0.id == id }).count == 1 else { continue }
+            let matches = drivers.indices.filter { drivers[$0].id == id }
+            if matches.count == 1, let j = matches.first, compatible(row,drivers[j]) { result[i] = j }
+        }
+        let remaining = reports.indices.filter { result[$0] == nil }
+        let candidates = drivers.indices.filter { !result.values.contains($0) }
+        for i in remaining {
+            let row = reports[i]
+            guard let text = row.model, !text.isEmpty,
+                  remaining.filter({ reports[$0].model == text }).count == 1 else { continue }
+            let matches = candidates.filter { drivers[$0].model == text && compatible(row,drivers[$0]) }
+            guard matches.count == 1, let j = matches.first else { continue }
+            // An ambiguous or conflicting explicit ID cannot be repaired by a name.
+            if let id = row.id, reports.filter({ $0.id == id }).count > 1 || drivers.contains(where: { $0.id == id }) { continue }
+            if let id = drivers[j].id, drivers.filter({ $0.id == id }).count > 1 || reports.contains(where: { $0.id == id }) { continue }
+            result[i] = j
+        }
+        return result
+    }
+    static func aggregateBadge(_ reports: [Map], entries: Int) -> String {
+        if reports.count == 1, let row = reports.first, let count = counts(row,nil,nil,[:]).first {
+            return "\(count.1) 核"
+        }
+        return "\(entries) 条记录"
+    }
+}
+
+private extension CoreEntry {
+    var gpuProvider: CoreEntry? {
+        var parent: io_registry_entry_t = 0
+        guard IORegistryEntryGetParentEntry(object, kIOServicePlane, &parent) == KERN_SUCCESS, parent != 0 else { return nil }
+        return CoreEntry(taking: parent)
+    }
+    var gpuDevice: Bool {
+        if isDevice("sgx") || isDevice("gpu") { return true }
+        let label = text("compatible")?.lowercased() ?? ""
+        return label.hasPrefix("gpu,") || label.hasPrefix("sgx,")
+    }
+    var acceleratorClass: String? {
+        text("IOClass") ?? (IOObjectCopyClass(object)?.takeRetainedValue() as String?)
+    }
 }
 
 private func coreGPU(_ records: [[String: Any]], devices: [CoreEntry], product: CoreEntry?) -> [HWNode] {
-    var entries: [(CoreEntry?, CoreEntry?)] = []
-    var seen = Set<UInt64>()
-    for gpu in devices.filter({ $0.isDevice("sgx") || $0.isDevice("gpu") }) {
-        let children = gpu.children(kIOServicePlane)
-        let drivers = children.filter { $0["gpu-core-count"] != nil || $0["MetalPluginName"] != nil ||
-            IOObjectConformsTo($0.object, "IOAccelerator") != 0 }
-        if drivers.isEmpty { entries.append((gpu, nil)) }
-        for driver in drivers {
-            if let id = driver.identifier, !seen.insert(id).inserted { continue }
-            entries.append((gpu, driver))
+    typealias Entry = (tree: CoreEntry?, driver: CoreEntry?, metal: MTLDevice?)
+    let hardware = devices.filter(\.gpuDevice)
+    var entries = [Entry]()
+    var seen = Set<UInt64>(), providers = Set<UInt64>()
+    func register(_ driver: CoreEntry, provider: CoreEntry?) {
+        guard let id = driver.identifier, seen.insert(id).inserted else { return }
+        if let key = provider?.identifier { providers.insert(key) }
+        entries.append((provider,driver,nil))
+    }
+    for tree in hardware {
+        for driver in tree.children(kIOServicePlane) where driver["gpu-core-count"] != nil ||
+            driver["GPUConfigurationVariable"] != nil || driver["MetalPluginName"] != nil ||
+            IOObjectConformsTo(driver.object, "IOAccelerator") != 0 || IOObjectConformsTo(driver.object,"AGXAccelerator") != 0 {
+            register(driver,provider:tree)
         }
     }
-    for driver in CoreEntry.services("IOAccelerator") {
-        guard let id = driver.identifier, seen.insert(id).inserted else { continue }
-        entries.append((nil, driver))
+    for type in ["AGXAccelerator", "IOAccelerator"] {
+        for driver in CoreEntry.services(type) {
+            if let id = driver.identifier, seen.contains(id) { continue }
+            var parent = driver.gpuProvider
+            for _ in 0..<8 {
+                guard let node = parent, !node.gpuDevice else { break }
+                parent = node.gpuProvider
+            }
+            register(driver,provider:parent?.gpuDevice == true ? parent : nil)
+        }
     }
-    func node(_ gpu: [String: Any], _ device: CoreEntry?, _ current: CoreEntry?) -> HWNode {
-        let model = coreString(gpu["sppci_model"]) ?? coreString(gpu["_name"]) ?? current?.text("model") ?? device?.name ?? "GPU"
-        let config = current?["GPUConfigurationVariable"] as? [String: Any] ?? [:]
-        let hardwareCount = current?.number("gpu-core-count") ?? device?.number("gpu-core-count") ?? coreInt(config["num_cores"])
-        let profileCount = corePositive(coreInt(gpu["sppci_cores"]))
-        let cores = profileCount ?? corePositive(hardwareCount)
-        let stats = current?["PerformanceStatistics"] as? [String: Any] ?? [:]
-        let table = CoreClocks.MHz(device?["perf-states"], count: device?.number("perf-state-count"))
-        let metal = coreString(gpu["spdisplays_metal"]) ?? coreString(gpu["spdisplays_metal_family"])
+    for tree in hardware where !providers.contains(tree.identifier ?? 0) { entries.append((tree,nil,nil)) }
+    // MTLCopyAllDevices can still supply a model and architecture when the
+    // profiler or accelerators are inaccessible. Join only by registry ID.
+    for gpu in MTLCopyAllDevices() {
+        if gpu.registryID != 0, let i = entries.firstIndex(where: { $0.driver?.identifier == gpu.registryID }) {
+            entries[i].metal = gpu
+        } else {
+            entries.append((nil,nil,gpu))
+        }
+    }
+    guard !records.isEmpty || !entries.isEmpty else { return [] }
+
+    func node(_ gpu: [String: Any], _ pair: Entry) -> HWNode {
+        let device = pair.tree, current = pair.driver
+        let model = coreString(gpu["sppci_model"]) ?? pair.metal?.name ?? current?.text("model") ?? device?.text("model") ?? GPUFacts.model(gpu)
+        let architecture = GPUFacts.runtimeName(pair.metal)
+        let code = GPUFacts.architectureCode(architecture)
+        let config = current?["GPUConfigurationVariable"] as? [String:Any] ?? [:]
+        let counts = GPUFacts.counts(gpu, current?["gpu-core-count"], device?["gpu-core-count"], config)
+        let selected = counts.first
+        let conflict = Set(counts.map { $0.1 }).count > 1
+        let stats = current?["PerformanceStatistics"] as? [String:Any] ?? [:]
+        let table = CoreClocks.MHz(device?["perf-states"], count: device?.number("perf-state-count") ?? device?.number("gpu-num-perf-states"))
+        let metal = coreString(gpu["spdisplays_metal"]) ?? coreString(gpu["spdisplays_metal_family"]) ?? coreString(gpu["spdisplays_mtlgpufamilysupport"])
+        let metalName = metal?.replacingOccurrences(of:"spdisplays_metal",with:"Metal ")
+        let vendor = GPUFacts.vendor(gpu) ?? current?.text("vendor") ?? device?.text("manufacturer")
+        let vendorID = GPUFacts.unsigned(current?["vendor-id"] ?? device?["vendor-id"] ?? gpu["sppci_vendor-id"])
+        var identity = coreGroup("图形处理器",
+            coreField("芯片型号", model),
+            coreField("架构代号 · Metal", code ?? architecture),
+            coreNumber("核心数", selected?.1),
+            coreField("核心数来源", selected?.0),
+            coreField("核心数差异", conflict ? "各来源的统计范围可能不同。主值按来源优先级选取，不累计各节点。" : nil),
+            coreField("厂商", vendor),
+            coreField("厂商编号", vendorID.map { "0x" + String($0, radix:16, uppercase:true) }),
+            coreField("设备树名称", device?.name),
+            coreNumber("晶粒编号", device?.die),
+            coreField("设备树兼容标识", device?.text("compatible")),
+            coreField("总线", (gpu["sppci_bus"] as? String) == "spdisplays_builtin" ? "内建" : coreString(gpu["sppci_bus"])),
+            coreField("Metal 支持", metal == "spdisplays_supported" ? "支持" : metalName),
+            coreField("图形特性集", device != nil ? product?.text("graphics-featureset-class") : nil),
+            coreField("显存", coreString(gpu["spdisplays_vram"]) ?? coreString(gpu["spdisplays_vram_shared"])))
+        identity.fields += HardwareVendors.fields(.pci,id:gpu["sppci_vendor-id"],label:"PCI 厂商 ID 持有者")
         let groups = [
-            coreGroup("图形处理器",
-                HWField("芯片型号", model),
-                coreNumber("核心数", cores),
-                coreNumber("驱动核心数字段", hardwareCount != cores ? hardwareCount : nil),
-                coreField("设备树名称", device?.name),
-                coreNumber("晶粒编号", device?.die),
-                coreField("兼容标识", device?.text("compatible")),
-                coreField("厂商编号", current?.number("vendor-id").map(coreHex)),
-                coreField("总线", (gpu["sppci_bus"] as? String) == "spdisplays_builtin" ? "内建" : coreString(gpu["sppci_bus"])),
-                coreField("Metal 支持", metal == "spdisplays_supported" ? "支持" : metal),
-                coreField("图形特性集", device != nil ? product?.text("graphics-featureset-class") : nil),
-                coreField("显存", coreString(gpu["spdisplays_vram"]) ?? coreString(gpu["spdisplays_vram_shared"])),
-                coreField("GPU 代号", coreString(config["gpu_gen"])),
-                coreField("GPU 变体", coreString(config["gpu_var"])),
-                coreField("mGPU 数量", coreString(config["num_mgpus"])),
-                coreField("USC 代号", coreString(config["usc_gen"]))
-            ),
-            HWGroup("动态频率档位", CoreClocks.fields(table, (device?.name ?? "GPU") + " / perf-states")),
+            identity,
+            GPUFacts.metalDetails(pair.metal),
+            GPUFacts.architecture(config,metalClass:current?.text("MetalPluginClassName")),
+            HWGroup("核心数字段核对", counts.count > 1 ? counts.map { HWField($0.0,String($0.1)) } : []),
+            HWGroup("固件频率档位", CoreClocks.fields(table, (device?.name ?? "GPU") + " / perf-states")),
             coreGroup("驱动与 Metal",
-                coreField("驱动类", current?.text("IOClass")),
-                coreField("驱动标识符", current?.text("CFBundleIdentifier")),
+                coreField("驱动类", current?.acceleratorClass),
+                coreField("驱动报告型号", current?.text("model")),
+                coreField("驱动标识符", current?.text("CFBundleIdentifier") ?? current?.text("CFBundleIdentifierKernel")),
                 coreField("源码版本", current?.text("IOSourceVersion")),
                 coreField("Metal 插件", current?.text("MetalPluginName")),
                 coreField("Metal 设备类", current?.text("MetalPluginClassName")),
@@ -434,36 +764,83 @@ private func coreGPU(_ records: [[String: Any]], devices: [CoreEntry], product: 
                 coreField("已分配系统内存", coreInt(stats["Alloc system memory"]).map(coreBytes))
             )
         ]
-        return HWNode("图形处理器 GPU", subtitle: coreJoined(model, table.last.map { "最高档 \($0) MHz" }),
-                      icon: "square.3.layers.3d", badge: cores.map { "\($0) 核" } ?? "", groups: groups.filter { !$0.fields.isEmpty })
+        return HWNode("图形处理器 GPU", subtitle: coreJoined(model ?? device?.name, code, table.last.map { "最高档 \($0) MHz" }),
+                      icon: "square.3.layers.3d", badge: selected.map { "\($0.1) 核" } ?? "", groups: groups.filter { !$0.fields.isEmpty })
     }
-    guard !records.isEmpty || !entries.isEmpty else { return [] }
-    let model = coreString(records.first?["sppci_model"])
-    let registryModel = entries.first?.1?.text("model")
-    if records.count <= 1 && entries.count <= 1 &&
-       (model == nil || registryModel == nil || model == registryModel) {
-        return [node(records.first ?? [:], entries.first?.0, entries.first?.1)]
+
+    let profiles = records.map { row in
+        GPUFacts.Identity(GPUFacts.unsigned(row["IORegistryEntryID"] ?? row["spdisplays_registry_id"]),
+                          GPUFacts.model(row), GPUFacts.unsigned(row["sppci_vendor-id"]))
     }
-    // One logical GPU may span several hardware entries. Keep the two views
-    // separate whenever there is no one-to-one mapping between them.
-    var children: [HWNode] = []
-    for (i, record) in records.enumerated() {
-        var item = node(record, nil, nil)
+    let drivers = entries.map { pair in
+        GPUFacts.Identity(pair.driver?.identifier ?? pair.metal?.registryID, pair.metal?.name ?? pair.driver?.text("model") ?? pair.tree?.text("model"),
+                          GPUFacts.unsigned(pair.driver?["vendor-id"] ?? pair.tree?["vendor-id"]))
+    }
+    let pairs = GPUFacts.pairs(profiles,drivers)
+    var children = records.enumerated().map { i, row -> HWNode in
+        var item = node(row, pairs[i].map { entries[$0] } ?? (nil,nil,nil))
         item.title = "GPU · 系统报告 \(i + 1)"
-        children.append(item)
+        return item
     }
-    for (i, pair) in entries.enumerated() {
-        var item = node([:], pair.0, pair.1)
+    for i in entries.indices where !pairs.values.contains(i) {
+        var item = node([:], entries[i])
         item.title = "GPU · 注册表节点 \(i + 1)"
         children.append(item)
     }
-    let headline = records.count == 1 ? children.first?.badge ?? "" : ""
-    return [HWNode("图形处理器 GPU", subtitle: "分来源列出", icon: "square.3.layers.3d", badge: headline,
+    if children.count == 1 {
+        children[0].title = "图形处理器 GPU"
+        return children
+    }
+    // A single logical GPU may span multiple dies. The headline uses its
+    // reported total only, never the sum of arbitrary accelerator entries.
+    let headline = GPUFacts.aggregateBadge(records,entries:children.count)
+    let caption = records.count == 1 ? GPUFacts.model(records[0]) : nil
+    return [HWNode("图形处理器 GPU", subtitle: caption ?? "分来源列出", icon: "square.3.layers.3d", badge: headline,
         groups: [HWGroup("系统与设备树", [
             HWField("系统报告条目", String(records.count)), HWField("注册表节点", String(entries.count)),
-            HWField("说明", "系统与注册表可能描述同一组硬件，核心数按各自来源显示。")
+            HWField("已核对关联", String(pairs.count)),
+            HWField("说明", "一个逻辑 GPU 可跨多个晶粒。无法唯一关联时分开列出，不合计核心数。")
         ])], children: children)]
 }
+
+#if DIAGNOSTICS
+func verifyGPUProfiles() {
+    typealias ID = GPUFacts.Identity
+    let a = ID(10,"same"), b = ID(11,"Same")
+    precondition(GPUFacts.pairs([a],[ID(nil,"same"),a]) == [0:1])
+    precondition(GPUFacts.pairs([ID(10,"gpu"),ID(nil,"same")],[a]) == [0:0])
+    precondition(GPUFacts.pairs([a,ID(nil,"same")],[b,a]) == [0:1,1:0])
+    precondition(GPUFacts.pairs([a,a],[a]).isEmpty)
+    precondition(GPUFacts.pairs([a],[a,a]).isEmpty)
+    precondition(GPUFacts.aggregateBadge([[:]],entries:2) == "2 条记录")
+    precondition(GPUFacts.aggregateBadge([["sppci_cores":32]],entries:2) == "32 核")
+    precondition(GPUFacts.aggregateBadge([["sppci_cores":8],["sppci_cores":12]],entries:2) == "2 条记录")
+    precondition(GPUFacts.architectureCode("applegpu_g42s") == "G42S")
+    precondition(GPUFacts.architectureCode("AGXAcceleratorG42X") == nil)
+    precondition(GPUFacts.architectureCode("applegpu_new_format") == nil)
+    precondition(GPUFacts.pairs([a,b],[b,a]) == [0:1,1:0])
+    precondition(GPUFacts.pairs([ID(nil,"same")],[a,b]).isEmpty)
+    precondition(GPUFacts.pairs([ID(nil,"x"),ID(nil,"x")],[ID(nil,"X")]).isEmpty)
+    precondition(GPUFacts.pairs([ID(nil,"x",1)],[ID(nil,"X",2)]).isEmpty)
+    precondition(GPUFacts.pairs([ID(nil,nil)],[ID(nil,nil)]).isEmpty)
+    for order in 1...6 {
+        for variant in [""," Pro"," Max"," Ultra"] {
+            let name = "Apple M\(order)" + variant
+            let model = GPUFacts.model(["sppci_model":name])
+            precondition(GPUFacts.pairs([ID(nil,model)],[ID(12,name.lowercased())]) == [0:0])
+        }
+    }
+    let config: GPUFacts.Map = ["num_cores":32, "num_mgpus":2, "core_mask_list":[255,63], "gpu_gen":42,"gpu_var":"Q","usc_gen":7]
+    let counts = GPUFacts.counts(["sppci_cores":"14 cores"], Data([14,0,0,0]), nil, config)
+    precondition(counts.map { $0.1 } == [14,14,32])
+    precondition(GPUFacts.counts(["sppci_cores":true], 0, nil, [:]).isEmpty)
+    precondition(GPUFacts.counts(["sppci_cores":"0"], "0x0a", nil, [:]).first?.1 == 10)
+    let fields = GPUFacts.architecture(config,metalClass:"AGXG42QDevice").fields.map(\.value)
+    precondition(fields.contains("G42Q") && fields.contains("8 + 6") && fields.contains("7"))
+    precondition(GPUFacts.architecture([:],metalClass:"AGXAcceleratorG42X").fields.isEmpty)
+    print("PASS GPU identities, per-source counts, masks, die ambiguity and device-class identifiers")
+}
+#endif
 
 private func coreANE(_ entry: CoreEntry, clocks: CoreClocks?) -> HWNode {
     let driver = entry.children(kIOServicePlane).first { $0["DeviceProperties"] != nil } ?? entry.driver
@@ -530,6 +907,9 @@ private func coreControllers(_ devices: [CoreEntry]) -> HWNode? {
         } else { address = nil }
         let group = coreGroup(title,
             coreField("设备类型", type),
+            coreField("制造商", device.text("manufacturer") ?? device.text("vendor-name") ?? driver?.text("Manufacturer")),
+            coreField("芯片型号",device.text("model") ?? driver?.text("Model Number")),
+            coreField("设备厂商 ID",device.number("vendor-id").map(coreHex)),
             coreNumber("晶粒编号", device.die),
             coreField("兼容标识", device.text("compatible")),
             coreField("总线地址字段", address),
@@ -573,30 +953,44 @@ private func coreControllers(_ devices: [CoreEntry]) -> HWNode? {
                   groups: [HWGroup("设备树分类", summary)], children: children)
 }
 
-func collectCore() -> [HWNode] {
+func collectCore(_ displays: DisplaySnapshot = DisplaySnapshot()) -> [HWNode] {
     let tree = CoreEntry("/")
     let chosen = CoreEntry("/chosen")
     let product = CoreEntry("/product")
     let roots = tree?.children() ?? []
-    let arms = roots.filter { $0.isDevice("arm-io") }
-    let arm = arms.first ?? CoreEntry("/arm-io")
-    let devices = arms.isEmpty ? (arm?.children() ?? []) : arms.flatMap { $0.children() }
+    // Some packages enumerate several SoC trees with local, repeating IDs.
+    func isContainer(_ node: CoreEntry) -> Bool { node.isDevice("die") || node.isDevice("soc") }
+    let top = roots + roots.filter(isContainer).flatMap { $0.children() }
+    var arms = top.filter { $0.isDevice("arm-io") || $0.isDevice("arm-io-die") }
+    if arms.isEmpty, let bus = CoreEntry("/arm-io") { arms = [bus] }
+    let arm = arms.first
+    let immediate = arms.flatMap { $0.children() }
+    let devices = immediate + immediate.filter(isContainer).flatMap { $0.children() }
+    func busValues(_ read: (CoreEntry) -> String?) -> String? {
+        let values = arms.compactMap(read)
+        guard !values.isEmpty else { return nil }
+        if Set(values).count == 1 { return values.first }
+        return arms.enumerated().compactMap { index,bus in read(bus).map { "节点 \(index+1) · " + $0 } }.joined(separator:"、")
+    }
     let clocks = devices.filter { $0.isDevice("pmgr") }.map { CoreClocks($0) }
     // SPHardwareDataType may block while it queries Activation Lock. On Apple
     // Silicon the device tree already exposes the identifiers and boot stages.
-    let types = ["SPSoftwareDataType", "SPMemoryDataType", "SPDisplaysDataType"]
+    let types = ["SPSoftwareDataType", "SPMemoryDataType"]
     var profile: [String: [[String: Any]]] = [:]
     if let data = runCommand("/usr/sbin/system_profiler", ["-json", "-detailLevel", "mini"] + types, timeout: 8),
        let sections = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
         for key in types { profile[key] = sections[key] as? [[String: Any]] }
     }
-    let needsHardware = product?.text("product-name") == nil || product?.text("product-soc-name") == nil
+    let brand = coreString(coreSys("machdep.cpu.brand_string"))
+    let soc = product?.text("product-soc-name")
+    let needsHardware = product?.text("product-name") == nil || (soc == nil && brand == nil)
     let hw = needsHardware ? (profiler("SPHardwareDataType", timeout: 12).first ?? [:]) : [:]
     let os = profile["SPSoftwareDataType"]?.first ?? [:]
     let model = coreString(hw["machine_model"]) ?? tree?.text("model") ?? coreString(coreSys("hw.model")) ?? "未报告"
     let name = coreString(hw["machine_name"]) ?? product?.text("product-name")?.components(separatedBy: " (").first ?? "Mac"
-    let chip = coreString(hw["chip_type"]) ?? product?.text("product-soc-name") ?? coreString(coreSys("machdep.cpu.brand_string")) ?? "未报告"
-    let banks = profile["SPMemoryDataType"] ?? []
+    let identity = ChipIdentity(brand:brand,product:soc,report:coreString(hw["chip_type"]))
+    let chip = identity.model
+    let banks = profile["SPMemoryDataType"] ?? profiler("SPMemoryDataType",timeout:4)
     let total = banks.count == 1 ? coreString(banks.first?["SPMemoryDataType"]) : nil
     let bytes = coreCount("hw.memsize") ?? corePositive(Int(exactly: ProcessInfo.processInfo.physicalMemory))
     let memory = coreString(hw["physical_memory"]) ?? total ?? bytes.map(coreBytes) ?? "未报告"
@@ -606,9 +1000,9 @@ func collectCore() -> [HWNode] {
         guard let region = tree?.text("region-info"), !part.hasSuffix(region), !part.contains("/") else { return part }
         return part + region
     }
-    let cpuTrees = roots.filter { $0.isDevice("cpus") }
+    let cpuTrees = (top + devices).filter { $0.isDevice("cpus") }
     let cpu = coreCPU(chip, cpus: cpuTrees.isEmpty ? [CoreEntry("/cpus")].compactMap { $0 } : cpuTrees, clocks: clocks)
-    let gpus = coreGPU(profile["SPDisplaysDataType"] ?? [], devices: devices, product: product)
+    let gpus = coreGPU(displays.load(), devices: devices, product: product)
     let neural = coreNeural(devices, clocks)
     let ram = coreMemory(banks, capacity: memory, chosen: chosen, product: product, controllers: devices.filter { $0.isDevice("mcc") })
     let groups = [
@@ -623,15 +1017,19 @@ func collectCore() -> [HWNode] {
             coreField("神经网络引擎", neural.map { coreJoined($0.badge, $0.subtitle) }.joined(separator: "、"))
         ),
         coreGroup("芯片与平台",
-            coreField("平台代号", tree?.text("platform-name")),
-            coreField("SoC 代际", arm?.text("soc-generation")),
+            coreField("系统处理器型号", identity.brand),
+            coreField("产品 SoC 名称", identity.product),
+            coreField("系统报告芯片", identity.report),
+            coreField("CPU 家族代号", CPUFamily.name(coreNum("hw.cpufamily"))),
+            coreField("平台代号", tree?.text("platform-name") ?? arm?.text("platform-name")),
+            coreField("SoC 代际", busValues { $0.text("soc-generation") }),
             coreField("芯片编号", chosen?.number("chip-id").map(coreHex)),
-            coreField("芯片修订号", arm?.number("chip-revision").map(coreHex)),
+            coreField("芯片修订号", busValues { $0.number("chip-revision").map(coreHex) }),
             coreField("主板编号", chosen?.number("board-id").map(coreHex)),
-            coreField("硬件目标", tree?.text("target-type")),
+            coreField("硬件目标", tree?.text("target-type") ?? coreString(coreSys("hw.targettype"))),
             coreField("硬件子型号", tree?.text("target-sub-type")),
             coreField("无线芯片标识", product?.text("wifi-chipset")),
-            coreField("平台驱动", arm?.driver?.text("CFBundleIdentifier"))
+            coreField("平台驱动", busValues { $0.driver?.text("CFBundleIdentifier") })
         ),
         coreGroup("系统与固件",
             coreField("内核版本", coreString(os["kernel_version"]) ?? coreString(coreSys("kern.osrelease"))),
@@ -644,7 +1042,7 @@ func collectCore() -> [HWNode] {
             coreField("硬件虚拟化", coreNum("kern.hv_support").map { $0 == 1 ? "支持" : "未报告支持" })
         ),
         coreGroup("制造与设备标识",
-            coreField("制造商", tree?.text("manufacturer")),
+            coreField("制造商", tree?.text("manufacturer") ?? product?.text("manufacturer")),
             coreField("原产地代码", tree?.text("country-of-origin")),
             coreField("地区代码", tree?.text("region-info")),
             coreField("设备序列号", tree?.text("IOPlatformSerialNumber") ?? coreString(hw["serial_number"]), sensitive: true),

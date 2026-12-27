@@ -41,3 +41,18 @@ func registry(_ arguments: [String]) -> [[String: Any]] {
           let object = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) else { return [] }
     return object as? [[String: Any]] ?? []
 }
+
+// Both pages in a refresh consume one immutable system report. A stalled
+// Bluetooth or audio reporter cannot suppress the CPU, GPU or memory results.
+final class DisplaySnapshot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rows: [[String:Any]]?
+    func load() -> [[String:Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let rows { return rows }
+        let result = profiler("SPDisplaysDataType",timeout:8)
+        rows = result
+        return result
+    }
+}
